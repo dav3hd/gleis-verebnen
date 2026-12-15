@@ -12,7 +12,8 @@ pip install -r requirements.txt
 ```
 python verebnen.py <ordner | datei.meta | datei.laz ...> -o ausgabe \
     [--half-width 1.5] [--alpha-source meta|rails|cant] [--direction-source vector|angles] [--laz-out] \
-    [--denoise [--denoise-cell 0.03] [--denoise-min 3] [--denoise-drop]]
+    [--denoise [--denoise-cell 0.03] [--denoise-min 3] [--denoise-drop]] \
+    [--engstellen [--profil datei.txt | --profil-halbbreite 2.60 --profil-hmin 0.05 --profil-hmax 5.00]]
 ```
 Ein Ordner wird im Batch-Modus verarbeitet (alle Paare `<name>.meta` / `<name>.laz`).
 
@@ -37,6 +38,28 @@ auf einen dichten Fleck zusammen und bleiben erhalten; vereinzelte Streupunkte b
   Nachbarzahlen. Daran lassen sich die Parameter auf die Punktdichte abstimmen. Ebenfalls gezählt
   werden Punkte, die im Eingangs-LAZ schon als Klasse 7/18 (Rauschen) markiert sind.
 
+## Engstellen (`--engstellen`)
+Als Engstelle gilt **jedes einzelne Objekt**, das mit mindestens einem Messpunkt in das Bezugsprofil einragt.
+Standard ist ein Rechteck |QG| ≤ 2,60 m, 0,05 m < HG ≤ 5,00 m (Profil + 10 cm). Mit `--profil` lässt sich
+ein beliebiges Polygon laden (je Zeile `QG HG`, Trennung Leerzeichen, `;` oder `,`).
+
+Verfahren (`engstellen.py`):
+1. Belegungsraster mit 1 cm Zellen im Analysefenster (Profil + 40 cm seitlich und oben), Lücken bis 3 cm schließen.
+2. Objekte = zusammenhängende belegte Bereiche; Objekte unter 20 Punkten gelten als Rest-Rauschen.
+3. Freien Raum vom Gleis aus fluten; seine Kontur ist die gleiszugewandte Kante aller Objekte.
+4. Kontur mit Douglas-Peucker vereinfachen (`--eng-vereinfachung`, 1 cm), Eckpunkte je Objekt zu
+   Knotenketten zusammenfassen und auf den nächsten Messpunkt einrasten.
+5. Ein Objekt, das vom Gleis aus vollständig verdeckt ist, wird trotzdem gemeldet; seine Knoten sind dann
+   der Objektumriss (Hinweis im Bericht).
+
+Ausgaben je Objekt: `<Gleis>_<Station>_E01.csv` (Kette, Knoten, QG, HG) mit Kopf (Seite, Einragtiefe,
+kleinster Seitenabstand zur Gleisachse, niedrigster Punkt, Bezugsprofil). Dazu Layer `ENGSTELLEN`/`PROFIL`
+in der DXF, Darstellung im PNG und Abschnitt `engstellen` im JSON-Bericht. Rauschpunkte aus `--denoise`
+werden nicht verwendet.
+
+**Offen:** Ausgabe als `.lue`-Datei (DB-Lichtraumdatenbank). Das Format ist nicht öffentlich dokumentiert;
+der Writer folgt, sobald eine Beispieldatei oder die Spezifikation vorliegt.
+
 ## Kontrollen
 Schienenpunkte QG ≈ ∓Gauge/2, HG ≈ 0 (1 mm); |R−L| ≈ Gauge; t·(R−L) ≈ 0; Azimut aus t ≈ `AzimuthAngle_rad`;
 CRS aus dem LAZ-Header; Abbruch, wenn TrackCenter außerhalb der Bounding Box liegt (falsches Koordinatensystem).
@@ -47,7 +70,7 @@ JSON-Bericht, optional LAZ mit X=QG, Y=HG, Z=s. Dazu `zusammenfassung.json` für
 
 ## Tests / Demo
 ```
-pytest
+pytest test_verebnen.py test_engstellen.py
 python make_demo.py demo_daten && python verebnen.py demo_daten -o ausgabe --laz-out --denoise
 ```
 `make_demo.py` erzeugt synthetische Querschnitte aus der Beispiel-Meta, inklusive verstreuter Rauschpunkte über dem Gleis.

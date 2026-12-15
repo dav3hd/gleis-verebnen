@@ -3,4 +3,6 @@ laspy[lazrs]>=2.4
 ezdxf>=1.1
 matplotlib>=3.7
 pyproj>=3.5
+scipy>=1.10
+scikit-image>=0.21
 pytest>=7.0

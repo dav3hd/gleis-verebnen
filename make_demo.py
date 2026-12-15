@@ -50,9 +50,12 @@ def profile_points(rng: np.random.Generator, n_long: int = 60) -> np.ndarray:
 
 
 def make(out_dir: Path, name: str = "Gls4_26749.600", meta_text: str = EXAMPLE_META,
-         seed: int = 1, crs_epsg: int | None = 31468, noise_points: int = 0) -> tuple[Path, Path]:
+         seed: int = 1, crs_epsg: int | None = 31468, noise_points: int = 0,
+         mast: bool = False) -> tuple[Path, Path]:
     """noise_points: zusätzliche, zufällig verstreute Einzelpunkte oberhalb des Gleises
-    (QG ±4 m, HG 0.3–3 m, s ±2 m) zum Testen des Rauschfilters."""
+    (QG ±4 m, HG 0.3–3 m, s ±2 m) zum Testen des Rauschfilters.
+    mast: Mast rechts (Vorderkante QG +2,30 m, 15 cm tief, HG −0,2…6,0 m) mit Ausleger zum Gleis
+    (Unterkante HG 4,50 m, bis QG +2,00 m) – ragt in das Profil ±2,60 m ein."""
     import laspy
     out_dir.mkdir(parents=True, exist_ok=True)
     meta_path = out_dir / f"{name}.meta"
@@ -67,6 +70,13 @@ def make(out_dir: Path, name: str = "Gls4_26749.600", meta_text: str = EXAMPLE_M
                                                  rng.uniform(0.3, 3.0, noise_points)])])
     # über 4 m entlang der Achse verteilen (Filter schneidet auf ±1.5 m)
     s = rng.uniform(-2.0, 2.0, len(prof))
+    if mast:
+        n = 60000
+        mq = np.concatenate([np.full(n // 2, 2.30), rng.uniform(2.30, 2.45, n // 4), rng.uniform(2.00, 2.30, n // 4)])
+        mh = np.concatenate([rng.uniform(-0.2, 6.0, n // 2), rng.uniform(-0.2, 6.0, n // 4), rng.uniform(4.50, 4.70, n // 4)])
+        mh[-n // 4:][: n // 8] = 4.50                       # Ausleger-Unterkante dicht belegt
+        prof = np.vstack([prof, np.column_stack([mq + rng.normal(0, 0.002, n), mh])])
+        s = np.concatenate([s, rng.uniform(-0.15, 0.15, n)])
     qg, hg = prof[:, 0], prof[:, 1]
     ca, sa = math.cos(alpha), math.sin(alpha)
     q, h = qg * ca - hg * sa, qg * sa + hg * ca  # inverse Drehung

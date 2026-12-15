@@ -8,6 +8,7 @@ Ablauf je Querschnitt (Paar <name>.meta / <name>.laz):
     4. Filtern auf |s| <= Halbbreite (Standard SectionLength_m / 2)
     5. Drehung um den Überhöhungswinkel α:  QG = q cosα + h sinα;  HG = -q sinα + h cosα
     5b. optional (--denoise): Rasterfilter in QG/HG, vereinzelte Punkte als Rauschen markieren/entfernen
+    5c. optional (--engstellen): Objekte, die in das Bezugsprofil einragen, mit Knoten der Kante
     6. Kontrollen + Ausgabe (CSV, DXF, PNG, JSON, optional LAZ)
 
 Alle Rechnungen in float64; c wird vor jeder weiteren Operation abgezogen.
@@ -323,7 +324,7 @@ def write_csv(path: Path, header: list[str], cols: dict[str, np.ndarray]) -> Non
 
 
 def write_dxf(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, rails_hg: np.ndarray,
-              title: str, noise: np.ndarray | None = None) -> None:
+              title: str, noise: np.ndarray | None = None, eng: dict[str, Any] | None = None) -> None:
     import ezdxf
     doc = ezdxf.new("R2010")
     doc.header["$INSUNITS"] = 6  # Meter
@@ -344,11 +345,23 @@ def write_dxf(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, 
     msp.add_line((-0.05, 0), (0.05, 0), dxfattribs={"layer": "URSPRUNG"})
     msp.add_line((0, -0.05), (0, 0.05), dxfattribs={"layer": "URSPRUNG"})
     msp.add_text(title, height=0.05, dxfattribs={"layer": "TEXT"}).set_placement((0.0, -0.3))
+    if eng is not None:
+        doc.layers.add("PROFIL", color=1, linetype="DASHED" if "DASHED" in doc.linetypes else "Continuous")
+        doc.layers.add("ENGSTELLEN", color=30)
+        msp.add_lwpolyline([tuple(v) for v in eng["profil"]], close=True, dxfattribs={"layer": "PROFIL"})
+        for e in eng["engstellen"]:
+            for kette in e.ketten:
+                msp.add_lwpolyline([tuple(v) for v in kette.tolist()], dxfattribs={"layer": "ENGSTELLEN"})
+                for v in kette.tolist():
+                    msp.add_point(tuple(v), dxfattribs={"layer": "ENGSTELLEN"})
+            x, y = e.ketten[0][0].tolist() if e.ketten else e.massgebender_punkt
+            msp.add_text(f"E{e.nr:02d}", height=0.05, dxfattribs={"layer": "ENGSTELLEN"}).set_placement((x, y))
     doc.saveas(path)
 
 
 def write_png(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, rails_hg: np.ndarray,
-              title: str, rgb: np.ndarray | None = None, noise: np.ndarray | None = None) -> None:
+              title: str, rgb: np.ndarray | None = None, noise: np.ndarray | None = None,
+              eng: dict[str, Any] | None = None) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -364,6 +377,15 @@ def write_png(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, 
     for x, y, t in zip(rails_qg, rails_hg, ("L", "R")):
         ax.annotate(t, (x, y), xytext=(4, 6), textcoords="offset points", color="#c0392b")
     ax.plot([0], [0], "+", ms=12, mew=1.6, color="#1f4e8c", label="Ursprung (Gleismitte SOK)")
+    if eng is not None:
+        P = np.vstack([eng["profil"], eng["profil"][0]])
+        ax.plot(P[:, 0], P[:, 1], "--", color="#c0392b", lw=1.0, label="Bezugsprofil")
+        palette = ["#e07b00", "#2a9d55", "#8e44ad", "#1f78b4", "#b15928", "#d6336c"]
+        for e in eng["engstellen"]:
+            col = palette[(e.nr - 1) % len(palette)]
+            for i, kette in enumerate(e.ketten):
+                ax.plot(kette[:, 0], kette[:, 1], "-o", ms=3, lw=1.2, color=col,
+                        label=f"E{e.nr:02d} {e.seite}, {sum(len(k) for k in e.ketten)} Knoten" if i == 0 else None)
     ax.axhline(0, color="#999999", lw=0.5, zorder=0)
     ax.axvline(0, color="#999999", lw=0.5, zorder=0)
     ax.set_aspect("equal", adjustable="datalim")
@@ -401,6 +423,27 @@ def write_laz(path: Path, las: Any, mask: np.ndarray, qg: np.ndarray, hg: np.nda
     out.write(path)
 
 
+def write_engstelle_csv(path: Path, meta: Meta, e: Any, eng: dict[str, Any], laz_path: Path) -> None:
+    """Knoten eines Engstellen-Objekts (QG/HG im gedrehten Gleissystem, Ursprung SOK Gleismitte)."""
+    hdr = [
+        f"Gleis: {meta.track_name}",
+        f"Station: {meta.chainage:.4f} m",
+        f"Engstelle: E{e.nr:02d} ({e.seite})",
+        f"Einragtiefe in Bezugsprofil: {e.einragtiefe:.4f} m; Punkte im Profil: {e.punkte_im_profil}",
+        f"Maßgebender Punkt (größte Einragtiefe): QG {e.massgebender_punkt[0]:+.4f} HG {e.massgebender_punkt[1]:+.4f}",
+        f"Kleinster Seitenabstand zur Gleisachse: {abs(e.kleinster_seitenabstand[0]):.4f} m "
+        f"(QG {e.kleinster_seitenabstand[0]:+.4f} HG {e.kleinster_seitenabstand[1]:+.4f})",
+        f"Niedrigster Punkt im Profil: QG {e.niedrigster_punkt[0]:+.4f} HG {e.niedrigster_punkt[1]:+.4f}",
+        "Bezugsprofil (QG HG): " + "; ".join(f"{a:+.3f} {b:+.3f}" for a, b in eng["profil"]),
+        f"Max. Einrastabstand Knoten -> Messpunkt: {e.einrastabstand_max * 1000:.1f} mm",
+        f"Quelle: {laz_path}",
+    ] + ([f"Hinweis: {e.hinweis}"] if e.hinweis else [])
+    rows = [(ki + 1, ni + 1, a, b) for ki, k in enumerate(e.ketten) for ni, (a, b) in enumerate(k)]
+    data = np.array(rows, dtype=np.float64).reshape(-1, 4)
+    np.savetxt(path, data, delimiter=",", fmt=["%d", "%d", "%.4f", "%.4f"],
+               header="\n".join(hdr) + "\nKette,Knoten,QG,HG", comments="# ")
+
+
 def write_json(path: Path, report: dict[str, Any]) -> None:
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=_json_default), encoding="utf-8")
 
@@ -429,6 +472,8 @@ class Options:
     denoise_cell: float = 0.03
     denoise_min: int = 3
     denoise_drop: bool = False
+    engstellen: bool = False
+    eng_params: Any = None   # engstellen.EngstellenParams
 
 
 @dataclass
@@ -496,6 +541,21 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
             noise = None
     n_out = len(qg)
 
+    eng: dict[str, Any] | None = None
+    if opt.engstellen:
+        import engstellen as E
+        sel = np.ones(n_out, dtype=bool) if noise is None else ~noise   # Rauschpunkte nicht verwenden
+        t0 = time.perf_counter()
+        eng = E.detect(qg[sel], hg[sel], opt.eng_params)
+        log.info("Engstellen: %d Objekt(e) ragen in das Bezugsprofil (%d Objekte im Fenster, %.2f s)",
+                 len(eng["engstellen"]), eng["objekte_gesamt"], time.perf_counter() - t0)
+        for e in eng["engstellen"]:
+            log.info("  E%02d %-12s Seitenabstand %.3f m (HG %+.3f), niedrigster Punkt HG %+.3f, "
+                     "Einragtiefe %.3f m, %d Knoten%s",
+                     e.nr, e.seite, abs(e.kleinster_seitenabstand[0]), e.kleinster_seitenabstand[1],
+                     e.niedrigster_punkt[1], e.einragtiefe, sum(len(k) for k in e.ketten),
+                     f"  [{e.hinweis}]" if e.hinweis else "")
+
     checks = validate(meta, frame, alpha.alpha)
     rails_qg, rails_hg, _ = transform(frame, np.vstack([meta.vec("LeftRail_m"), meta.vec("RightRail_m")]),
                                       alpha.alpha)
@@ -518,7 +578,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
     title = f"{meta.track_name}  Station {meta.chainage:.3f} m   α={alpha.alpha:+.6f} rad ({alpha.source})"
     if opt.write_dxf:
         outputs["dxf"] = f"{stem}.dxf"
-        write_dxf(Path(outputs["dxf"]), qg, hg, rails_qg, rails_hg, title, noise)
+        write_dxf(Path(outputs["dxf"]), qg, hg, rails_qg, rails_hg, title, noise, eng)
     if opt.write_png:
         rgb = None
         if {"red", "green", "blue"} <= dims and n_out:
@@ -526,10 +586,16 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
             mx = rgb.max()
             rgb = rgb / (65535.0 if mx > 255 else 255.0) if mx > 0 else None
         outputs["png"] = f"{stem}.png"
-        write_png(Path(outputs["png"]), qg, hg, rails_qg, rails_hg, title, rgb, noise)
+        write_png(Path(outputs["png"]), qg, hg, rails_qg, rails_hg, title, rgb, noise, eng)
     if opt.laz_out:
         outputs["laz"] = f"{stem}_QG_HG_s.laz"
         write_laz(Path(outputs["laz"]), las, mask, qg, hg, s, noise)
+    if eng is not None:
+        outputs["engstellen"] = []
+        for e in eng["engstellen"]:
+            fn = Path(f"{stem}_E{e.nr:02d}.csv")
+            write_engstelle_csv(fn, meta, e, eng, laz_path)
+            outputs["engstellen"].append(str(fn))
 
     all_ok = all(c["ok"] for c in checks)
     report = {
@@ -548,6 +614,11 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
         "filter": {"half_width_m": hw, "points_total": n_total, "points_kept": n_kept, "points_output": n_out,
                    "s_range_all": [float(s_all.min()), float(s_all.max())] if n_total else None},
         "denoise": denoise_info,
+        "engstellen": None if eng is None else {
+            "fenster": eng["fenster"], "profil": eng["profil"], "punkte_fenster": eng["punkte_fenster"],
+            "objekte_gesamt": eng["objekte_gesamt"],
+            "parameter": {k: v for k, v in vars(opt.eng_params).items() if k != "profile"},
+            "objekte": [e.to_dict() for e in eng["engstellen"]]},
         "rails_transformed": {"left": {"QG": rails_qg[0], "HG": rails_hg[0]},
                               "right": {"QG": rails_qg[1], "HG": rails_hg[1]}},
         "crs": crs,
@@ -612,6 +683,18 @@ def main(argv: list[str] | None = None) -> int:
                     help="Mindestanzahl Nachbarn in der 3x3-Zellnachbarschaft (Standard 3)")
     ap.add_argument("--denoise-drop", action="store_true",
                     help="Rauschpunkte entfernen statt markieren (impliziert --denoise)")
+    ap.add_argument("--engstellen", action="store_true",
+                    help="Engstellen erkennen: jedes Objekt, das in das Bezugsprofil einragt, mit Knoten ausgeben")
+    ap.add_argument("--profil", type=Path, default=None,
+                    help="Bezugsprofil als Polygon-Datei (je Zeile 'QG HG'); Standard: Rechteck aus den folgenden Werten")
+    ap.add_argument("--profil-halbbreite", type=float, default=2.60, help="Rechteckprofil |QG| [m] (Standard 2.60)")
+    ap.add_argument("--profil-hmin", type=float, default=0.05, help="Rechteckprofil Unterkante HG [m] (Standard 0.05)")
+    ap.add_argument("--profil-hmax", type=float, default=5.00, help="Rechteckprofil Oberkante HG [m] (Standard 5.00)")
+    ap.add_argument("--eng-zelle", type=float, default=0.01, help="Rasterweite Engstellen [m] (Standard 0.01)")
+    ap.add_argument("--eng-vereinfachung", type=float, default=0.01,
+                    help="Douglas-Peucker-Toleranz für Knoten [m] (Standard 0.01)")
+    ap.add_argument("--eng-luecke", type=float, default=0.03,
+                    help="Lücken bis zu diesem Radius schließen [m] (Standard 0.03)")
     ap.add_argument("--no-dxf", action="store_true")
     ap.add_argument("--no-png", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -624,7 +707,13 @@ def main(argv: list[str] | None = None) -> int:
                   direction_source=a.direction_source, laz_out=a.laz_out,
                   write_dxf=not a.no_dxf, write_png=not a.no_png,
                   denoise=a.denoise or a.denoise_drop, denoise_cell=a.denoise_cell,
-                  denoise_min=a.denoise_min, denoise_drop=a.denoise_drop)
+                  denoise_min=a.denoise_min, denoise_drop=a.denoise_drop, engstellen=a.engstellen)
+    if a.engstellen:
+        import engstellen as E
+        prof = E.load_profile(str(a.profil)) if a.profil else E.rect_profile(
+            a.profil_halbbreite, a.profil_hmin, a.profil_hmax)
+        opt.eng_params = E.EngstellenParams(profile=prof, cell=a.eng_zelle, simplify=a.eng_vereinfachung,
+                                            close_r=a.eng_luecke)
     pairs = collect_pairs(a.inputs)
     if not pairs:
         log.error("Keine verarbeitbaren .meta/.laz-Paare gefunden")
@@ -641,16 +730,19 @@ def main(argv: list[str] | None = None) -> int:
                 "station": r.report.get("station_m"), "alpha": r.report.get("alpha", {}).get("value_rad"),
                 "points": r.report.get("filter", {}).get("points_output"),
                 "noise": r.report.get("denoise", {}).get("noise_points"),
+                "engstellen": len((r.report.get("engstellen") or {}).get("objekte", []))
+                if r.report.get("engstellen") else None,
                 "failed_checks": [c["name"] for c in r.report.get("checks", []) if not c["ok"]]}
                for r in results]
     opt.out_dir.mkdir(parents=True, exist_ok=True)
     write_json(opt.out_dir / "zusammenfassung.json", {"sections": summary})
-    print(f"\n{'Querschnitt':<28}{'Punkte':>9}  {'α [rad]':>10}  Status")
+    print(f"\n{'Querschnitt':<28}{'Punkte':>9}  {'α [rad]':>10}  {'Engst.':>6}  Status")
     for s in summary:
         status = "FEHLER: " + s["error"] if s["error"] else ("OK" if s["ok"] else "WARNUNG " + ",".join(s["failed_checks"]))
         pts = s["points"] if s["points"] is not None else "-"
         alpha = f"{s['alpha']:+.6f}" if s["alpha"] is not None else "-"
-        print(f"{s['name']:<28}{pts:>9}  {alpha:>10}  {status}")
+        eng_n = s["engstellen"] if s["engstellen"] is not None else "-"
+        print(f"{s['name']:<28}{pts:>9}  {alpha:>10}  {eng_n:>6}  {status}")
     return 0 if all(r.error is None for r in results) else 1
 
 
