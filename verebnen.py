@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Gleisquerschnitt aus einer LAZ-Punktwolke ins gedrehte Gleiskoordinatensystem (QG/HG) verebnen.
+
+Ablauf je Querschnitt (Paar <name>.meta / <name>.laz):
+    1. .meta lesen (Schlüssel=Wert, Vektoren mit ';')
+    2. Gleisachsensystem t/n/v am Ursprung c = TrackCenter_m aufbauen
+    3. Punkte transformieren: d = p - c; s = d·t; q = d·n; h = d·v
+    4. Filtern auf |s| <= Halbbreite (Standard SectionLength_m / 2)
+    5. Drehung um den Überhöhungswinkel α:  QG = q cosα + h sinα;  HG = -q sinα + h cosα
+    6. Kontrollen + Ausgabe (CSV, DXF, PNG, JSON, optional LAZ)
+
+Alle Rechnungen in float64; c wird vor jeder weiteren Operation abgezogen.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+log = logging.getLogger("verebnen")
+
+# Toleranzen der Kontrollen
+TOL_RAIL_M = 0.001          # Schienenpunkte QG/HG
+TOL_GAUGE_M = 0.001         # |R-L| gegen Gauge_m
+TOL_PERP_M = 0.001          # t·(R-L)
+TOL_AZIMUTH_RAD = 5e-4      # DirectionVector ist nur 4-stellig gerundet (~1e-4 rad)
+BBOX_MARGIN_M = 0.01        # Toleranz der Bounding-Box-Prüfung
+
+
+# ----------------------------------------------------------------------------- Meta
+@dataclass
+class Meta:
+    raw: dict[str, str]
+    source: Path | None = None
+
+    def f(self, key: str) -> float:
+        return float(self.raw[key])
+
+    def vec(self, key: str) -> np.ndarray:
+        parts = [p for p in self.raw[key].split(";") if p.strip()]
+        v = np.array([float(p) for p in parts], dtype=np.float64)
+        if v.shape != (3,):
+            raise ValueError(f"{key}: 3 Komponenten erwartet, erhalten {len(v)}")
+        return v
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        return self.raw.get(key, default)
+
+    @property
+    def track_name(self) -> str:
+        return self.raw.get("TrackName") or self.raw.get("AnalysisName") or "Gleis"
+
+    @property
+    def chainage(self) -> float:
+        return self.f("Chainage_m")
+
+
+REQUIRED_KEYS = ("Chainage_m", "TrackCenter_m", "LeftRail_m", "RightRail_m", "DirectionVector_m")
+
+
+def parse_meta(path_or_text: str | Path) -> Meta:
+    """Liest eine .meta-Datei (oder deren Text). Kommentare mit '#' werden ignoriert."""
+    src: Path | None = None
+    if isinstance(path_or_text, Path) or (isinstance(path_or_text, str) and "=" not in path_or_text):
+        src = Path(path_or_text)
+        text = src.read_text(encoding="utf-8-sig")
+    else:
+        text = str(path_or_text)
+    raw: dict[str, str] = {}
+    for lineno, line in enumerate(text.splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "=" not in line:
+            log.warning("Meta Zeile %d ohne '=' ignoriert: %r", lineno, line)
+            continue
+        k, v = line.split("=", 1)
+        raw[k.strip()] = v.strip()
+    missing = [k for k in REQUIRED_KEYS if k not in raw]
+    if missing:
+        raise ValueError(f"Meta {src or ''}: fehlende Schlüssel {missing}")
+    return Meta(raw=raw, source=src)
+
+
+# ----------------------------------------------------------------------------- Frame
+@dataclass
+class Frame:
+    c: np.ndarray   # Ursprung (TrackCenter)
+    t: np.ndarray   # Stationierungsrichtung (3D)
+    n: np.ndarray   # horizontal, nach rechts
+    v: np.ndarray   # nach oben, senkrecht zu t
+    direction_source: str = "vector"
+
+
+def _unit(x: np.ndarray) -> np.ndarray:
+    nrm = float(np.linalg.norm(x))
+    if nrm == 0.0:
+        raise ValueError("Nullvektor kann nicht normiert werden")
+    return x / nrm
+
+
+def build_frame(meta: Meta, direction_source: str = "vector") -> Frame:
+    """Baut das Achsensystem. direction_source: 'vector' (DirectionVector_m) oder
+    'angles' (AzimuthAngle_rad/VerticalAngle_rad, höhere Stellenzahl)."""
+    c = meta.vec("TrackCenter_m")
+    if direction_source == "vector":
+        t = _unit(meta.vec("DirectionVector_m"))
+    elif direction_source == "angles":
+        az, va = meta.f("AzimuthAngle_rad"), meta.f("VerticalAngle_rad")
+        t = _unit(np.array([math.sin(az) * math.cos(va), math.cos(az) * math.cos(va), math.sin(va)]))
+    else:
+        raise ValueError(f"unbekannte direction_source {direction_source!r}")
+    n = _unit(np.array([t[1], -t[0], 0.0]))
+    v = _unit(np.cross(n, t))
+    lr = meta.vec("RightRail_m") - meta.vec("LeftRail_m")
+    if float(np.dot(n, lr)) <= 0.0:
+        raise ValueError(
+            "n zeigt nicht von LeftRail zu RightRail (n·(R-L) <= 0) – "
+            "Richtungsvektor oder Schienenzuordnung prüfen")
+    return Frame(c=c, t=t, n=n, v=v, direction_source=direction_source)
+
+
+# ----------------------------------------------------------------------------- Transformation
+def to_track(frame: Frame, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Weltkoordinaten (N,3) -> (s, q, h). c wird zuerst abgezogen."""
+    d = np.asarray(pts, dtype=np.float64) - frame.c
+    return d @ frame.t, d @ frame.n, d @ frame.v
+
+
+def rotate_cant(q: np.ndarray, h: np.ndarray, alpha: float) -> tuple[np.ndarray, np.ndarray]:
+    ca, sa = math.cos(alpha), math.sin(alpha)
+    return q * ca + h * sa, -q * sa + h * ca
+
+
+def transform(frame: Frame, pts: np.ndarray, alpha: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Weltkoordinaten (N,3) -> (QG, HG, s)."""
+    s, q, h = to_track(frame, pts)
+    qg, hg = rotate_cant(q, h, alpha)
+    return qg, hg, s
+
+
+@dataclass
+class AlphaResult:
+    alpha: float
+    source: str
+    raw_value: float
+    sign: int
+    rail_hg_plus: tuple[float, float]
+    rail_hg_minus: tuple[float, float]
+    note: str = ""
+
+
+def determine_alpha(meta: Meta, frame: Frame, source: str = "meta", quiet: bool = False) -> AlphaResult:
+    """Bestimmt α aus der gewählten Quelle und wählt das Vorzeichen so, dass beide
+    Schienenpunkte HG ≈ 0 liefern (rechte Schiene höher -> α > 0 dreht sie nach unten)."""
+    rails = np.vstack([meta.vec("LeftRail_m"), meta.vec("RightRail_m")])
+    _, q, h = to_track(frame, rails)
+    if source == "meta":
+        raw = meta.f("InclinationCw_rad")
+    elif source == "rails":
+        raw = math.atan((h[1] - h[0]) / (q[1] - q[0]))
+    elif source == "cant":
+        raw = math.asin(meta.f("Cant_m") / meta.f("CantBase_m"))
+    else:
+        raise ValueError(f"unbekannte alpha-source {source!r}")
+
+    def resid(a: float) -> tuple[float, float]:
+        _, hg = rotate_cant(q, h, a)
+        return float(hg[0]), float(hg[1])
+
+    rp, rm = resid(abs(raw)), resid(-abs(raw))
+    ep, em = max(map(abs, rp)), max(map(abs, rm))
+    note = ""
+    if abs(ep - em) < 1e-6:  # Schienen praktisch gleich hoch -> Vorzeichen nicht bestimmbar
+        sign = 1 if raw >= 0 else -1
+        note = "Schienenhöhen gleich (<1 µm Unterschied) – Vorzeichen aus Quelle übernommen"
+    else:
+        sign = 1 if ep < em else -1
+    alpha = sign * abs(raw)
+    (log.debug if quiet else log.info)("α = %+.6f rad (Quelle %s, Rohwert %+.6f, Vorzeichen %+d; |HG|max Schienen: +α %.4f mm, -α %.4f mm)",
+             alpha, source, raw, sign, ep * 1e3, em * 1e3)
+    return AlphaResult(alpha, source, raw, sign, rp, rm, note)
+
+
+# ----------------------------------------------------------------------------- LAZ / Kontrollen
+def read_crs(las: Any) -> dict[str, Any]:
+    info: dict[str, Any] = {"wkt": None, "epsg": None, "name": None, "vlrs": []}
+    for vlr in list(las.header.vlrs) + list(getattr(las, "evlrs", None) or []):
+        info["vlrs"].append(f"{vlr.user_id}/{vlr.record_id}: {vlr.description}".strip())
+    try:
+        crs = las.header.parse_crs()
+    except Exception as exc:  # pyproj fehlt oder VLR defekt
+        info["error"] = str(exc)
+        crs = None
+    if crs is not None:
+        info["name"] = crs.name
+        info["epsg"] = crs.to_epsg()
+        info["wkt"] = crs.to_wkt()
+    return info
+
+
+def check_bbox(las: Any, c: np.ndarray, margin: float = BBOX_MARGIN_M) -> dict[str, Any]:
+    mins = np.asarray(las.header.mins, dtype=np.float64)
+    maxs = np.asarray(las.header.maxs, dtype=np.float64)
+    inside = bool(np.all(c >= mins - margin) and np.all(c <= maxs + margin))
+    return {"mins": mins.tolist(), "maxs": maxs.tolist(), "track_center": c.tolist(), "inside": inside}
+
+
+def _check(name: str, value: float, expected: float, tol: float, unit: str) -> dict[str, Any]:
+    dev = value - expected
+    ok = abs(dev) <= tol
+    if not ok:
+        log.warning("Kontrolle %s überschritten: %.6f (erwartet %.6f, Abw. %.6f %s, Tol. %g)",
+                    name, value, expected, dev, unit, tol)
+    return {"name": name, "value": value, "expected": expected, "deviation": dev,
+            "tolerance": tol, "unit": unit, "ok": ok}
+
+
+def validate(meta: Meta, frame: Frame, alpha: float) -> list[dict[str, Any]]:
+    L, R = meta.vec("LeftRail_m"), meta.vec("RightRail_m")
+    gauge = meta.f("Gauge_m") if meta.get("Gauge_m") else float(np.linalg.norm(R - L))
+    qg, hg, s = transform(frame, np.vstack([L, R]), alpha)
+    checks = [
+        _check("LeftRail_QG", float(qg[0]), -gauge / 2, TOL_RAIL_M, "m"),
+        _check("LeftRail_HG", float(hg[0]), 0.0, TOL_RAIL_M, "m"),
+        _check("RightRail_QG", float(qg[1]), gauge / 2, TOL_RAIL_M, "m"),
+        _check("RightRail_HG", float(hg[1]), 0.0, TOL_RAIL_M, "m"),
+        _check("LeftRail_s", float(s[0]), 0.0, TOL_RAIL_M, "m"),
+        _check("RightRail_s", float(s[1]), 0.0, TOL_RAIL_M, "m"),
+        _check("Spurweite_|R-L|", float(np.linalg.norm(R - L)), gauge, TOL_GAUGE_M, "m"),
+        _check("Rechtwinkligkeit_t·(R-L)", float(np.dot(frame.t, R - L)), 0.0, TOL_PERP_M, "m"),
+    ]
+    if meta.get("AzimuthAngle_rad"):
+        az = math.atan2(frame.t[0], frame.t[1])
+        exp = meta.f("AzimuthAngle_rad")
+        d = (az - exp + math.pi) % (2 * math.pi) - math.pi  # auf [-π, π) wickeln
+        checks.append(_check("Azimut", exp + d, exp, TOL_AZIMUTH_RAD, "rad"))
+    return checks
+
+
+# ----------------------------------------------------------------------------- Writer
+def base_name(meta: Meta) -> str:
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in meta.track_name)
+    return f"{safe}_{meta.chainage:.3f}"
+
+
+def header_lines(meta: Meta, alpha: AlphaResult, frame: Frame, laz_path: Path, half_width: float) -> list[str]:
+    return [
+        f"Gleis: {meta.track_name} ({meta.get('AnalysisName', '')})",
+        f"Station: {meta.chainage:.4f} m",
+        f"alpha: {alpha.alpha:+.6f} rad ({math.degrees(alpha.alpha):+.5f}°) Quelle={alpha.source} "
+        f"Rohwert={alpha.raw_value:+.6f} Vorzeichen={alpha.sign:+d}",
+        f"Ursprung (TrackCenter): {frame.c[0]:.4f};{frame.c[1]:.4f};{frame.c[2]:.4f}",
+        f"t: {frame.t[0]:.7f};{frame.t[1]:.7f};{frame.t[2]:.7f} (Quelle {frame.direction_source})",
+        f"Filter: |s| <= {half_width:.4f} m",
+        f"Quelldateien: {meta.source} | {laz_path}",
+        "QG nach rechts in Stationierungsrichtung, HG nach oben im gedrehten Gleissystem, s Abstand zur Profilebene",
+    ]
+
+
+def write_csv(path: Path, header: list[str], cols: dict[str, np.ndarray]) -> None:
+    names = list(cols)
+    fmts = []
+    for k in names:
+        fmts.append("%.4f" if k in ("QG", "HG", "s") else "%d")
+    data = np.column_stack([cols[k] for k in names])
+    hdr = "\n".join(header) + "\n" + ",".join(names)
+    np.savetxt(path, data, delimiter=",", fmt=fmts, header=hdr, comments="# ")
+
+
+def write_dxf(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, rails_hg: np.ndarray,
+              title: str) -> None:
+    import ezdxf
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 6  # Meter
+    doc.layers.add("PUNKTE", color=8)
+    doc.layers.add("SCHIENEN", color=1)
+    doc.layers.add("URSPRUNG", color=5)
+    doc.layers.add("TEXT", color=7)
+    msp = doc.modelspace()
+    for x, y in zip(qg.tolist(), hg.tolist()):
+        msp.add_point((x, y), dxfattribs={"layer": "PUNKTE"})
+    for name, x, y in zip(("L", "R"), rails_qg.tolist(), rails_hg.tolist()):
+        msp.add_point((x, y), dxfattribs={"layer": "SCHIENEN"})
+        msp.add_circle((x, y), 0.01, dxfattribs={"layer": "SCHIENEN"})
+        msp.add_text(name, height=0.03, dxfattribs={"layer": "SCHIENEN"}).set_placement((x, y + 0.03))
+    msp.add_point((0.0, 0.0), dxfattribs={"layer": "URSPRUNG"})
+    msp.add_line((-0.05, 0), (0.05, 0), dxfattribs={"layer": "URSPRUNG"})
+    msp.add_line((0, -0.05), (0, 0.05), dxfattribs={"layer": "URSPRUNG"})
+    msp.add_text(title, height=0.05, dxfattribs={"layer": "TEXT"}).set_placement((0.0, -0.3))
+    doc.saveas(path)
+
+
+def write_png(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, rails_hg: np.ndarray,
+              title: str, rgb: np.ndarray | None = None) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(12, 7), dpi=150)
+    color: Any = "#5f6b7a" if rgb is None else rgb
+    ax.scatter(qg, hg, s=0.6, c=color, linewidths=0, rasterized=True, label=f"Punkte ({len(qg)})")
+    ax.plot(rails_qg, rails_hg, "o", ms=7, mfc="none", mec="#c0392b", mew=1.6, label="Schienenpunkte L/R")
+    for x, y, t in zip(rails_qg, rails_hg, ("L", "R")):
+        ax.annotate(t, (x, y), xytext=(4, 6), textcoords="offset points", color="#c0392b")
+    ax.plot([0], [0], "+", ms=12, mew=1.6, color="#1f4e8c", label="Ursprung (Gleismitte SOK)")
+    ax.axhline(0, color="#999999", lw=0.5, zorder=0)
+    ax.axvline(0, color="#999999", lw=0.5, zorder=0)
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_xlabel("QG [m]  (rechts in Stationierungsrichtung)")
+    ax.set_ylabel("HG [m]")
+    ax.set_title(title)
+    ax.grid(True, lw=0.3, alpha=0.5)
+    from matplotlib.lines import Line2D
+    handles, labels = ax.get_legend_handles_labels()
+    handles[0] = Line2D([], [], ls="none", marker="o", ms=3, color="#5f6b7a")
+    ax.legend(handles, labels, loc="upper right", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def write_laz(path: Path, las: Any, mask: np.ndarray, qg: np.ndarray, hg: np.ndarray, s: np.ndarray) -> None:
+    import copy
+    import laspy
+    header = laspy.LasHeader(point_format=copy.deepcopy(las.header.point_format), version=las.header.version)
+    header.scales = np.array([0.0001, 0.0001, 0.0001])
+    header.offsets = np.array([0.0, 0.0, 0.0])
+    out = laspy.LasData(header)
+    out.points = laspy.ScaleAwarePointRecord.zeros(int(mask.sum()), header=header)
+    for dim in las.point_format.dimension_names:
+        if dim in ("X", "Y", "Z"):
+            continue
+        out[dim] = np.asarray(las[dim])[mask]
+    out.x, out.y, out.z = qg, hg, s
+    out.write(path)
+
+
+def write_json(path: Path, report: dict[str, Any]) -> None:
+    path.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=_json_default), encoding="utf-8")
+
+
+def _json_default(o: Any) -> Any:
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer, np.bool_)):
+        return o.item()
+    if isinstance(o, Path):
+        return str(o)
+    raise TypeError(type(o))
+
+
+# ----------------------------------------------------------------------------- Ablauf
+@dataclass
+class Options:
+    out_dir: Path
+    half_width: float | None = None
+    alpha_source: str = "meta"
+    direction_source: str = "vector"
+    laz_out: bool = False
+    write_dxf: bool = True
+    write_png: bool = True
+
+
+@dataclass
+class SectionResult:
+    name: str
+    ok: bool
+    report: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+
+def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult:
+    import laspy
+    meta = parse_meta(meta_path)
+    name = base_name(meta)
+    log.info("=== %s  (%s, %s)", name, meta_path.name, laz_path.name)
+    frame = build_frame(meta, opt.direction_source)
+    alpha = determine_alpha(meta, frame, opt.alpha_source)
+
+    las = laspy.read(laz_path)
+    crs = read_crs(las)
+    log.info("CRS: %s (EPSG %s)", crs.get("name") or "nicht im Header", crs.get("epsg"))
+    bbox = check_bbox(las, frame.c)
+    if not bbox["inside"]:
+        raise RuntimeError(
+            f"TrackCenter {frame.c.tolist()} liegt nicht in der Bounding Box der Punktwolke "
+            f"{bbox['mins']} – {bbox['maxs']}. Vermutlich falsches Koordinatensystem "
+            f"(Meta vs. LAZ, z. B. GK4 vs. UTM32) oder falsches Dateipaar.")
+
+    pts = np.column_stack([np.asarray(las.x, dtype=np.float64),
+                           np.asarray(las.y, dtype=np.float64),
+                           np.asarray(las.z, dtype=np.float64)])
+    qg_all, hg_all, s_all = transform(frame, pts, alpha.alpha)
+    hw = opt.half_width if opt.half_width is not None else meta.f("SectionLength_m") / 2
+    mask = np.abs(s_all) <= hw
+    qg, hg, s = qg_all[mask], hg_all[mask], s_all[mask]
+    n_total, n_kept = len(pts), int(mask.sum())
+    log.info("Punkte gesamt %d, nach Filter |s|<=%.3f m: %d", n_total, hw, n_kept)
+    if n_kept == 0:
+        log.warning("Keine Punkte nach Filter!")
+
+    checks = validate(meta, frame, alpha.alpha)
+    rails_qg, rails_hg, _ = transform(frame, np.vstack([meta.vec("LeftRail_m"), meta.vec("RightRail_m")]),
+                                      alpha.alpha)
+
+    opt.out_dir.mkdir(parents=True, exist_ok=True)
+    stem = opt.out_dir / name
+    hdr = header_lines(meta, alpha, frame, laz_path, hw)
+    cols: dict[str, np.ndarray] = {"QG": qg, "HG": hg, "s": s}
+    dims = set(las.point_format.dimension_names)
+    for d in ("intensity", "classification", "red", "green", "blue"):
+        if d in dims:
+            cols[d] = np.asarray(las[d])[mask].astype(np.int64)
+    outputs = {"csv": f"{stem}.csv"}
+    write_csv(Path(outputs["csv"]), hdr, cols)
+    title = f"{meta.track_name}  Station {meta.chainage:.3f} m   α={alpha.alpha:+.6f} rad ({alpha.source})"
+    if opt.write_dxf:
+        outputs["dxf"] = f"{stem}.dxf"
+        write_dxf(Path(outputs["dxf"]), qg, hg, rails_qg, rails_hg, title)
+    if opt.write_png:
+        rgb = None
+        if {"red", "green", "blue"} <= dims and n_kept:
+            rgb = np.column_stack([cols["red"], cols["green"], cols["blue"]]).astype(np.float64)
+            mx = rgb.max()
+            rgb = rgb / (65535.0 if mx > 255 else 255.0) if mx > 0 else None
+        outputs["png"] = f"{stem}.png"
+        write_png(Path(outputs["png"]), qg, hg, rails_qg, rails_hg, title, rgb)
+    if opt.laz_out:
+        outputs["laz"] = f"{stem}_QG_HG_s.laz"
+        write_laz(Path(outputs["laz"]), las, mask, qg, hg, s)
+
+    all_ok = all(c["ok"] for c in checks)
+    report = {
+        "name": name,
+        "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "sources": {"meta": str(meta_path), "laz": str(laz_path)},
+        "meta": meta.raw,
+        "track": meta.track_name,
+        "station_m": meta.chainage,
+        "frame": {"origin": frame.c, "t": frame.t, "n": frame.n, "v": frame.v,
+                  "direction_source": frame.direction_source},
+        "alpha": {"value_rad": alpha.alpha, "value_deg": math.degrees(alpha.alpha), "source": alpha.source,
+                  "raw_value_rad": alpha.raw_value, "sign": alpha.sign,
+                  "rail_HG_with_plus_alpha": alpha.rail_hg_plus, "rail_HG_with_minus_alpha": alpha.rail_hg_minus,
+                  "alternatives_rad": _alpha_alternatives(meta, frame), "note": alpha.note},
+        "filter": {"half_width_m": hw, "points_total": n_total, "points_kept": n_kept,
+                   "s_range_all": [float(s_all.min()), float(s_all.max())] if n_total else None},
+        "rails_transformed": {"left": {"QG": rails_qg[0], "HG": rails_hg[0]},
+                              "right": {"QG": rails_qg[1], "HG": rails_hg[1]}},
+        "crs": crs,
+        "bbox": bbox,
+        "checks": checks,
+        "all_checks_ok": all_ok,
+        "outputs": outputs,
+    }
+    write_json(Path(f"{stem}.json"), report)
+    report["outputs"]["json"] = f"{stem}.json"
+    log.info("Kontrollen: %s", "alle OK" if all_ok else "WARNUNGEN – siehe Bericht")
+    return SectionResult(name, all_ok, report)
+
+
+def _alpha_alternatives(meta: Meta, frame: Frame) -> dict[str, float | None]:
+    out: dict[str, float | None] = {}
+    for src in ("meta", "rails", "cant"):
+        try:
+            out[src] = determine_alpha(meta, frame, src, quiet=True).alpha
+        except (KeyError, ValueError, ZeroDivisionError):
+            out[src] = None
+    return out
+
+
+def collect_pairs(inputs: list[Path]) -> list[tuple[Path, Path]]:
+    """Akzeptiert Ordner, .meta- oder .laz-Dateien; liefert (meta, laz)-Paare."""
+    pairs: list[tuple[Path, Path]] = []
+    seen: set[Path] = set()
+    for inp in inputs:
+        metas = sorted(inp.glob("*.meta")) if inp.is_dir() else [inp.with_suffix(".meta")]
+        for m in metas:
+            if m in seen:
+                continue
+            seen.add(m)
+            laz = next((m.with_suffix(e) for e in (".laz", ".LAZ", ".las", ".LAS") if m.with_suffix(e).exists()),
+                       None)
+            if not m.exists():
+                log.error("Meta-Datei fehlt: %s", m)
+            elif laz is None:
+                log.error("Keine LAZ zu %s gefunden", m)
+            else:
+                pairs.append((m, laz))
+    return pairs
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Gleisquerschnitt (LAZ + .meta) in QG/HG verebnen")
+    ap.add_argument("inputs", nargs="+", type=Path, help="Ordner, .meta- oder .laz-Dateien")
+    ap.add_argument("-o", "--out", type=Path, default=Path("ausgabe"), help="Ausgabeordner")
+    ap.add_argument("--half-width", type=float, default=None,
+                    help="Filter |s| <= Wert [m] (Standard: SectionLength_m/2)")
+    ap.add_argument("--alpha-source", choices=("meta", "rails", "cant"), default="meta",
+                    help="Quelle des Überhöhungswinkels (Standard: InclinationCw_rad)")
+    ap.add_argument("--direction-source", choices=("vector", "angles"), default="vector",
+                    help="t aus DirectionVector_m (Standard) oder aus Azimut/Längsneigung")
+    ap.add_argument("--laz-out", action="store_true", help="zusätzlich LAZ mit X=QG, Y=HG, Z=s schreiben")
+    ap.add_argument("--no-dxf", action="store_true")
+    ap.add_argument("--no-png", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)-7s %(message)s")
+    for lib in ("matplotlib", "ezdxf"):
+        logging.getLogger(lib).setLevel(logging.WARNING)
+
+    opt = Options(out_dir=a.out, half_width=a.half_width, alpha_source=a.alpha_source,
+                  direction_source=a.direction_source, laz_out=a.laz_out,
+                  write_dxf=not a.no_dxf, write_png=not a.no_png)
+    pairs = collect_pairs(a.inputs)
+    if not pairs:
+        log.error("Keine verarbeitbaren .meta/.laz-Paare gefunden")
+        return 2
+    results: list[SectionResult] = []
+    for m, l in pairs:
+        try:
+            results.append(process_pair(m, l, opt))
+        except Exception as exc:
+            log.error("%s: %s", m.name, exc)
+            results.append(SectionResult(m.stem, False, error=str(exc)))
+
+    summary = [{"name": r.name, "ok": r.ok, "error": r.error,
+                "station": r.report.get("station_m"), "alpha": r.report.get("alpha", {}).get("value_rad"),
+                "points": r.report.get("filter", {}).get("points_kept"),
+                "failed_checks": [c["name"] for c in r.report.get("checks", []) if not c["ok"]]}
+               for r in results]
+    opt.out_dir.mkdir(parents=True, exist_ok=True)
+    write_json(opt.out_dir / "zusammenfassung.json", {"sections": summary})
+    print(f"\n{'Querschnitt':<28}{'Punkte':>9}  {'α [rad]':>10}  Status")
+    for s in summary:
+        status = "FEHLER: " + s["error"] if s["error"] else ("OK" if s["ok"] else "WARNUNG " + ",".join(s["failed_checks"]))
+        pts = s["points"] if s["points"] is not None else "-"
+        alpha = f"{s['alpha']:+.6f}" if s["alpha"] is not None else "-"
+        print(f"{s['name']:<28}{pts:>9}  {alpha:>10}  {status}")
+    return 0 if all(r.error is None for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
