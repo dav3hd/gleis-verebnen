@@ -50,7 +50,9 @@ def profile_points(rng: np.random.Generator, n_long: int = 60) -> np.ndarray:
 
 
 def make(out_dir: Path, name: str = "Gls4_26749.600", meta_text: str = EXAMPLE_META,
-         seed: int = 1, crs_epsg: int | None = 31468) -> tuple[Path, Path]:
+         seed: int = 1, crs_epsg: int | None = 31468, noise_points: int = 0) -> tuple[Path, Path]:
+    """noise_points: zusätzliche, zufällig verstreute Einzelpunkte oberhalb des Gleises
+    (QG ±4 m, HG 0.3–3 m, s ±2 m) zum Testen des Rauschfilters."""
     import laspy
     out_dir.mkdir(parents=True, exist_ok=True)
     meta_path = out_dir / f"{name}.meta"
@@ -60,6 +62,9 @@ def make(out_dir: Path, name: str = "Gls4_26749.600", meta_text: str = EXAMPLE_M
     alpha = determine_alpha(meta, fr, "rails", quiet=True).alpha
     rng = np.random.default_rng(seed)
     prof = profile_points(rng)
+    if noise_points:
+        prof = np.vstack([prof, np.column_stack([rng.uniform(-4, 4, noise_points),
+                                                 rng.uniform(0.3, 3.0, noise_points)])])
     # über 4 m entlang der Achse verteilen (Filter schneidet auf ±1.5 m)
     s = rng.uniform(-2.0, 2.0, len(prof))
     qg, hg = prof[:, 0], prof[:, 1]
@@ -85,6 +90,6 @@ def make(out_dir: Path, name: str = "Gls4_26749.600", meta_text: str = EXAMPLE_M
 
 if __name__ == "__main__":
     d = Path(sys.argv[1] if len(sys.argv) > 1 else "demo_daten")
-    print(make(d))
+    print(make(d, noise_points=60))
     # zweiter Querschnitt für den Batch-Modus (gleiche Geometrie, andere Station/Name)
-    print(make(d, "Gls4_26752.600", EXAMPLE_META.replace("26749.5999", "26752.6000"), seed=2))
+    print(make(d, "Gls4_26752.600", EXAMPLE_META.replace("26749.5999", "26752.6000"), seed=2, noise_points=60))

@@ -97,3 +97,70 @@ def test_bbox_abort(tmp_path: Path) -> None:
     m.write_text(EXAMPLE_META.replace("4477050", "377050"))
     with pytest.raises(RuntimeError, match="Koordinatensystem"):
         V.process_pair(m, l, V.Options(out_dir=tmp_path / "o"))
+
+
+# ----------------------------------------------------------------------------- Rauschfilter
+def test_grid_isolated_point_is_noise() -> None:
+    rng = np.random.default_rng(0)
+    cluster = rng.normal(0, 0.01, (200, 2))
+    pts = np.vstack([cluster, [[1.0, 1.0]]])
+    noise = V.grid_noise_mask(pts[:, 0], pts[:, 1], 0.03, 3)
+    assert noise[-1]
+    assert not noise[:-1].any()
+
+
+def test_grid_counts_exact_small_case() -> None:
+    # Zellen ix = 0, 1, 2 (Abstand 0↔2 = zwei Zellen -> keine Nachbarn), ein weit entfernter Punkt
+    x = np.array([0.00, 0.04, 0.07, 5.0])
+    y = np.array([0.00, 0.01, 0.02, 5.0])
+    np.testing.assert_array_equal(V.grid_neighbor_counts(x, y, 0.03), [1, 2, 1, 0])
+
+
+def test_grid_no_cell_boundary_effect() -> None:
+    """Punkt allein in seiner Zelle, aber direkt neben einem dichten Bereich der Nachbarzelle,
+    darf nicht als Rauschen gelten (Schwäche einer reinen Zellbelegung/Quadtree)."""
+    cell = 0.03
+    dense = np.column_stack([np.linspace(0.031, 0.059, 50), np.full(50, 0.015)])  # Zelle ix=1
+    lone = np.array([[0.0295, 0.015]])                                             # Zelle ix=0, 1.5 mm daneben
+    pts = np.vstack([dense, lone])
+    assert not V.grid_noise_mask(pts[:, 0], pts[:, 1], cell, 3)[-1]
+
+
+def test_grid_matches_bruteforce() -> None:
+    rng = np.random.default_rng(3)
+    pts = rng.uniform(0, 1, (800, 2))
+    cell = 0.05
+    got = V.grid_neighbor_counts(pts[:, 0], pts[:, 1], cell)
+    c = np.floor((pts - pts.min(axis=0)) / cell).astype(int)
+    diff = np.abs(c[:, None, :] - c[None, :, :]).max(axis=2)
+    np.testing.assert_array_equal(got, (diff <= 1).sum(axis=1) - 1)
+
+
+def test_grid_empty_and_invalid() -> None:
+    assert V.grid_noise_mask(np.array([]), np.array([]), 0.03, 3).size == 0
+    with pytest.raises(ValueError):
+        V.grid_neighbor_counts(np.zeros(3), np.zeros(3), 0.0)
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_end_to_end_denoise(tmp_path: Path, drop: bool) -> None:
+    make(tmp_path / "in", noise_points=60)
+    args = [str(tmp_path / "in"), "-o", str(tmp_path / "out"), "--laz-out",
+            "--denoise-drop" if drop else "--denoise"]
+    assert V.main(args) == 0
+    rep = json.loads((tmp_path / "out" / "Gls4_km_26749.600.json").read_text())
+    dn = rep["denoise"]
+    assert rep["all_checks_ok"] and dn["enabled"] and dn["mode"] == ("drop" if drop else "flag")
+    import laspy
+    out = laspy.read(tmp_path / "out" / "Gls4_km_26749.600_QG_HG_s.laz")
+    above = np.asarray(out.y) > 0.2            # dort liegt nur injiziertes Rauschen
+    if drop:
+        assert above.sum() <= 2                # (fast) alles Rauschen entfernt
+        assert rep["filter"]["points_output"] == rep["filter"]["points_kept"] - dn["noise_points"]
+    else:
+        cls = np.asarray(out.classification)
+        assert (cls[above] == V.NOISE_CLASS).mean() > 0.95      # Rauschen erkannt
+        assert (cls[~above] == V.NOISE_CLASS).mean() < 0.01     # Profil bleibt erhalten
+        csv = np.genfromtxt(tmp_path / "out" / "Gls4_km_26749.600.csv", delimiter=",", names=True,
+                            skip_header=9)
+        assert csv["noise"].sum() == dn["noise_points"]

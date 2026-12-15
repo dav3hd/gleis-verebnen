@@ -7,6 +7,7 @@ Ablauf je Querschnitt (Paar <name>.meta / <name>.laz):
     3. Punkte transformieren: d = p - c; s = d·t; q = d·n; h = d·v
     4. Filtern auf |s| <= Halbbreite (Standard SectionLength_m / 2)
     5. Drehung um den Überhöhungswinkel α:  QG = q cosα + h sinα;  HG = -q sinα + h cosα
+    5b. optional (--denoise): Rasterfilter in QG/HG, vereinzelte Punkte als Rauschen markieren/entfernen
     6. Kontrollen + Ausgabe (CSV, DXF, PNG, JSON, optional LAZ)
 
 Alle Rechnungen in float64; c wird vor jeder weiteren Operation abgezogen.
@@ -18,6 +19,7 @@ import json
 import logging
 import math
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -190,6 +192,44 @@ def determine_alpha(meta: Meta, frame: Frame, source: str = "meta", quiet: bool 
     return AlphaResult(alpha, source, raw, sign, rp, rm, note)
 
 
+# ----------------------------------------------------------------------------- Rauschfilter
+NOISE_CLASS = 7  # ASPRS "Low Point (Noise)"
+
+
+def grid_neighbor_counts(x: np.ndarray, y: np.ndarray, cell: float) -> np.ndarray:
+    """Anzahl Nachbarpunkte je Punkt in der eigenen und den 8 angrenzenden Rasterzellen
+    (Zellgröße = cell), ohne den Punkt selbst.
+
+    Vollständig vektorisiert, O(N log N) über np.unique/searchsorted auf belegten Zellen;
+    die 3x3-Nachbarschaft vermeidet die Randeffekte einer reinen Zellbelegung (Quadtree).
+    Der Suchbereich deckt einen Kreis mit Radius `cell` vollständig ab (max. ~2,8·cell diagonal).
+    """
+    if cell <= 0:
+        raise ValueError("Zellgröße muss > 0 sein")
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    if x.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    ix = np.floor((x - x.min()) / cell).astype(np.int64) + 1   # +1: Rand für Nachbar -1
+    iy = np.floor((y - y.min()) / cell).astype(np.int64) + 1
+    w = int(iy.max()) + 2                                         # kein Überlauf iy±1 in Nachbarspalte
+    cells, inv, cnt = np.unique(ix * w + iy, return_inverse=True, return_counts=True)
+    total = np.zeros(cells.size, dtype=np.int64)
+    last = cells.size - 1
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            nb = cells + dx * w + dy
+            pos = np.minimum(np.searchsorted(cells, nb), last)
+            hit = cells[pos] == nb
+            total[hit] += cnt[pos[hit]]
+    return total[inv.reshape(-1)] - 1
+
+
+def grid_noise_mask(x: np.ndarray, y: np.ndarray, cell: float, min_neighbors: int) -> np.ndarray:
+    """True = Rauschen (weniger als min_neighbors Nachbarn in der 3x3-Zellnachbarschaft)."""
+    return grid_neighbor_counts(x, y, cell) < min_neighbors
+
+
 # ----------------------------------------------------------------------------- LAZ / Kontrollen
 def read_crs(las: Any) -> dict[str, Any]:
     info: dict[str, Any] = {"wkt": None, "epsg": None, "name": None, "vlrs": []}
@@ -252,8 +292,9 @@ def base_name(meta: Meta) -> str:
     return f"{safe}_{meta.chainage:.3f}"
 
 
-def header_lines(meta: Meta, alpha: AlphaResult, frame: Frame, laz_path: Path, half_width: float) -> list[str]:
-    return [
+def header_lines(meta: Meta, alpha: AlphaResult, frame: Frame, laz_path: Path, half_width: float,
+                 denoise: str | None = None) -> list[str]:
+    lines = [
         f"Gleis: {meta.track_name} ({meta.get('AnalysisName', '')})",
         f"Station: {meta.chainage:.4f} m",
         f"alpha: {alpha.alpha:+.6f} rad ({math.degrees(alpha.alpha):+.5f}°) Quelle={alpha.source} "
@@ -264,6 +305,9 @@ def header_lines(meta: Meta, alpha: AlphaResult, frame: Frame, laz_path: Path, h
         f"Quelldateien: {meta.source} | {laz_path}",
         "QG nach rechts in Stationierungsrichtung, HG nach oben im gedrehten Gleissystem, s Abstand zur Profilebene",
     ]
+    if denoise:
+        lines.append(denoise)
+    return lines
 
 
 def write_csv(path: Path, header: list[str], cols: dict[str, np.ndarray]) -> None:
@@ -277,7 +321,7 @@ def write_csv(path: Path, header: list[str], cols: dict[str, np.ndarray]) -> Non
 
 
 def write_dxf(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, rails_hg: np.ndarray,
-              title: str) -> None:
+              title: str, noise: np.ndarray | None = None) -> None:
     import ezdxf
     doc = ezdxf.new("R2010")
     doc.header["$INSUNITS"] = 6  # Meter
@@ -285,9 +329,11 @@ def write_dxf(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, 
     doc.layers.add("SCHIENEN", color=1)
     doc.layers.add("URSPRUNG", color=5)
     doc.layers.add("TEXT", color=7)
+    doc.layers.add("RAUSCHEN", color=30)
     msp = doc.modelspace()
-    for x, y in zip(qg.tolist(), hg.tolist()):
-        msp.add_point((x, y), dxfattribs={"layer": "PUNKTE"})
+    flags = noise.tolist() if noise is not None else [False] * len(qg)
+    for x, y, nz in zip(qg.tolist(), hg.tolist(), flags):
+        msp.add_point((x, y), dxfattribs={"layer": "RAUSCHEN" if nz else "PUNKTE"})
     for name, x, y in zip(("L", "R"), rails_qg.tolist(), rails_hg.tolist()):
         msp.add_point((x, y), dxfattribs={"layer": "SCHIENEN"})
         msp.add_circle((x, y), 0.01, dxfattribs={"layer": "SCHIENEN"})
@@ -300,13 +346,18 @@ def write_dxf(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, 
 
 
 def write_png(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, rails_hg: np.ndarray,
-              title: str, rgb: np.ndarray | None = None) -> None:
+              title: str, rgb: np.ndarray | None = None, noise: np.ndarray | None = None) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(12, 7), dpi=150)
-    color: Any = "#5f6b7a" if rgb is None else rgb
-    ax.scatter(qg, hg, s=0.6, c=color, linewidths=0, rasterized=True, label=f"Punkte ({len(qg)})")
+    keep = np.ones(len(qg), dtype=bool) if noise is None else ~noise
+    color: Any = "#5f6b7a" if rgb is None else rgb[keep]
+    ax.scatter(qg[keep], hg[keep], s=0.6, c=color, linewidths=0, rasterized=True,
+               label=f"Punkte ({int(keep.sum())})")
+    if noise is not None and noise.any():
+        ax.scatter(qg[noise], hg[noise], s=6, marker="x", c="#e07b00", linewidths=0.6, rasterized=True,
+                   label=f"Rauschen ({int(noise.sum())})")
     ax.plot(rails_qg, rails_hg, "o", ms=7, mfc="none", mec="#c0392b", mew=1.6, label="Schienenpunkte L/R")
     for x, y, t in zip(rails_qg, rails_hg, ("L", "R")):
         ax.annotate(t, (x, y), xytext=(4, 6), textcoords="offset points", color="#c0392b")
@@ -327,7 +378,8 @@ def write_png(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, 
     plt.close(fig)
 
 
-def write_laz(path: Path, las: Any, mask: np.ndarray, qg: np.ndarray, hg: np.ndarray, s: np.ndarray) -> None:
+def write_laz(path: Path, las: Any, mask: np.ndarray, qg: np.ndarray, hg: np.ndarray, s: np.ndarray,
+              noise: np.ndarray | None = None) -> None:
     import copy
     import laspy
     header = laspy.LasHeader(point_format=copy.deepcopy(las.header.point_format), version=las.header.version)
@@ -340,6 +392,10 @@ def write_laz(path: Path, las: Any, mask: np.ndarray, qg: np.ndarray, hg: np.nda
             continue
         out[dim] = np.asarray(las[dim])[mask]
     out.x, out.y, out.z = qg, hg, s
+    if noise is not None and noise.any():
+        cls = np.asarray(out.classification).copy()
+        cls[noise] = NOISE_CLASS
+        out.classification = cls
     out.write(path)
 
 
@@ -367,6 +423,10 @@ class Options:
     laz_out: bool = False
     write_dxf: bool = True
     write_png: bool = True
+    denoise: bool = False
+    denoise_cell: float = 0.03
+    denoise_min: int = 3
+    denoise_drop: bool = False
 
 
 @dataclass
@@ -407,35 +467,67 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
     if n_kept == 0:
         log.warning("Keine Punkte nach Filter!")
 
+    noise: np.ndarray | None = None
+    denoise_info: dict[str, Any] = {"enabled": opt.denoise}
+    if "classification" in las.point_format.dimension_names and n_kept:
+        cls_in = np.asarray(las.classification)[mask]
+        denoise_info["input_class_7_or_18"] = int(np.isin(cls_in, (7, 18)).sum())
+    if opt.denoise and n_kept:
+        t0 = time.perf_counter()
+        counts = grid_neighbor_counts(qg, hg, opt.denoise_cell)
+        noise = counts < opt.denoise_min
+        dt = time.perf_counter() - t0
+        n_noise = int(noise.sum())
+        pct = np.percentile(counts, [1, 5, 50]).tolist()
+        log.info("Rauschfilter (Raster %.3f m, min. %d Nachbarn): %d von %d Punkten (%.2f %%) als Rauschen, %s, %.3f s",
+                 opt.denoise_cell, opt.denoise_min, n_noise, n_kept, 100.0 * n_noise / n_kept,
+                 "entfernt" if opt.denoise_drop else f"markiert (Klasse {NOISE_CLASS})", dt)
+        denoise_info.update({"cell_m": opt.denoise_cell, "min_neighbors": opt.denoise_min,
+                             "mode": "drop" if opt.denoise_drop else "flag", "noise_points": n_noise,
+                             "noise_percent": 100.0 * n_noise / n_kept,
+                             "neighbor_count_p1_p5_p50": pct, "seconds": dt})
+        if opt.denoise_drop:
+            idx = np.flatnonzero(mask)
+            mask = mask.copy()
+            mask[idx[noise]] = False
+            qg, hg, s = qg[~noise], hg[~noise], s[~noise]
+            noise = None
+    n_out = len(qg)
+
     checks = validate(meta, frame, alpha.alpha)
     rails_qg, rails_hg, _ = transform(frame, np.vstack([meta.vec("LeftRail_m"), meta.vec("RightRail_m")]),
                                       alpha.alpha)
 
     opt.out_dir.mkdir(parents=True, exist_ok=True)
     stem = opt.out_dir / name
-    hdr = header_lines(meta, alpha, frame, laz_path, hw)
+    hdr = header_lines(meta, alpha, frame, laz_path, hw, (
+        f"Rauschfilter: Raster {opt.denoise_cell} m, min. {opt.denoise_min} Nachbarn (3x3 Zellen), "
+        f"{denoise_info.get('noise_points', 0)} Punkte {'entfernt' if opt.denoise_drop else 'markiert (Spalte noise)'}"
+    ) if opt.denoise else None)
     cols: dict[str, np.ndarray] = {"QG": qg, "HG": hg, "s": s}
     dims = set(las.point_format.dimension_names)
     for d in ("intensity", "classification", "red", "green", "blue"):
         if d in dims:
             cols[d] = np.asarray(las[d])[mask].astype(np.int64)
+    if noise is not None:
+        cols["noise"] = noise.astype(np.int64)
     outputs = {"csv": f"{stem}.csv"}
     write_csv(Path(outputs["csv"]), hdr, cols)
     title = f"{meta.track_name}  Station {meta.chainage:.3f} m   α={alpha.alpha:+.6f} rad ({alpha.source})"
     if opt.write_dxf:
         outputs["dxf"] = f"{stem}.dxf"
-        write_dxf(Path(outputs["dxf"]), qg, hg, rails_qg, rails_hg, title)
+        write_dxf(Path(outputs["dxf"]), qg, hg, rails_qg, rails_hg, title, noise)
     if opt.write_png:
         rgb = None
-        if {"red", "green", "blue"} <= dims and n_kept:
+        if {"red", "green", "blue"} <= dims and n_out:
             rgb = np.column_stack([cols["red"], cols["green"], cols["blue"]]).astype(np.float64)
             mx = rgb.max()
             rgb = rgb / (65535.0 if mx > 255 else 255.0) if mx > 0 else None
         outputs["png"] = f"{stem}.png"
-        write_png(Path(outputs["png"]), qg, hg, rails_qg, rails_hg, title, rgb)
+        write_png(Path(outputs["png"]), qg, hg, rails_qg, rails_hg, title, rgb, noise)
     if opt.laz_out:
         outputs["laz"] = f"{stem}_QG_HG_s.laz"
-        write_laz(Path(outputs["laz"]), las, mask, qg, hg, s)
+        write_laz(Path(outputs["laz"]), las, mask, qg, hg, s, noise)
 
     all_ok = all(c["ok"] for c in checks)
     report = {
@@ -451,8 +543,9 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
                   "raw_value_rad": alpha.raw_value, "sign": alpha.sign,
                   "rail_HG_with_plus_alpha": alpha.rail_hg_plus, "rail_HG_with_minus_alpha": alpha.rail_hg_minus,
                   "alternatives_rad": _alpha_alternatives(meta, frame), "note": alpha.note},
-        "filter": {"half_width_m": hw, "points_total": n_total, "points_kept": n_kept,
+        "filter": {"half_width_m": hw, "points_total": n_total, "points_kept": n_kept, "points_output": n_out,
                    "s_range_all": [float(s_all.min()), float(s_all.max())] if n_total else None},
+        "denoise": denoise_info,
         "rails_transformed": {"left": {"QG": rails_qg[0], "HG": rails_hg[0]},
                               "right": {"QG": rails_qg[1], "HG": rails_hg[1]}},
         "crs": crs,
@@ -509,6 +602,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--direction-source", choices=("vector", "angles"), default="vector",
                     help="t aus DirectionVector_m (Standard) oder aus Azimut/Längsneigung")
     ap.add_argument("--laz-out", action="store_true", help="zusätzlich LAZ mit X=QG, Y=HG, Z=s schreiben")
+    ap.add_argument("--denoise", action="store_true",
+                    help="Rasterfilter in QG/HG: vereinzelte Punkte als Rauschen markieren (Klasse 7, Spalte noise)")
+    ap.add_argument("--denoise-cell", type=float, default=0.03,
+                    help="Zellgröße des Rasterfilters [m] (Standard 0.03)")
+    ap.add_argument("--denoise-min", type=int, default=3,
+                    help="Mindestanzahl Nachbarn in der 3x3-Zellnachbarschaft (Standard 3)")
+    ap.add_argument("--denoise-drop", action="store_true",
+                    help="Rauschpunkte entfernen statt markieren (impliziert --denoise)")
     ap.add_argument("--no-dxf", action="store_true")
     ap.add_argument("--no-png", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -519,7 +620,9 @@ def main(argv: list[str] | None = None) -> int:
 
     opt = Options(out_dir=a.out, half_width=a.half_width, alpha_source=a.alpha_source,
                   direction_source=a.direction_source, laz_out=a.laz_out,
-                  write_dxf=not a.no_dxf, write_png=not a.no_png)
+                  write_dxf=not a.no_dxf, write_png=not a.no_png,
+                  denoise=a.denoise or a.denoise_drop, denoise_cell=a.denoise_cell,
+                  denoise_min=a.denoise_min, denoise_drop=a.denoise_drop)
     pairs = collect_pairs(a.inputs)
     if not pairs:
         log.error("Keine verarbeitbaren .meta/.laz-Paare gefunden")
@@ -534,7 +637,8 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = [{"name": r.name, "ok": r.ok, "error": r.error,
                 "station": r.report.get("station_m"), "alpha": r.report.get("alpha", {}).get("value_rad"),
-                "points": r.report.get("filter", {}).get("points_kept"),
+                "points": r.report.get("filter", {}).get("points_output"),
+                "noise": r.report.get("denoise", {}).get("noise_points"),
                 "failed_checks": [c["name"] for c in r.report.get("checks", []) if not c["ok"]]}
                for r in results]
     opt.out_dir.mkdir(parents=True, exist_ok=True)

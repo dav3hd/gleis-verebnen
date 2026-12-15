@@ -11,7 +11,8 @@ pip install -r requirements.txt
 ## Aufruf
 ```
 python verebnen.py <ordner | datei.meta | datei.laz ...> -o ausgabe \
-    [--half-width 1.5] [--alpha-source meta|rails|cant] [--direction-source vector|angles] [--laz-out]
+    [--half-width 1.5] [--alpha-source meta|rails|cant] [--direction-source vector|angles] [--laz-out] \
+    [--denoise [--denoise-cell 0.03] [--denoise-min 3] [--denoise-drop]]
 ```
 Ein Ordner wird im Batch-Modus verarbeitet (alle Paare `<name>.meta` / `<name>.laz`).
 
@@ -21,6 +22,20 @@ Ein Ordner wird im Batch-Modus verarbeitet (alle Paare `<name>.meta` / `<name>.l
 - QG = q·cos α + h·sin α; HG = −q·sin α + h·cos α
 - α aus `InclinationCw_rad` (Standard), aus den Schienenpunkten oder aus `asin(Cant_m/CantBase_m)`;
   das Vorzeichen wird so gewählt, dass beide Schienenpunkte HG ≈ 0 ergeben.
+
+## Rauschfilter (`--denoise`)
+Läuft nach der Verebnung in der QG/HG-Ebene. Längs laufende Objekte (Fahrdraht, Kabel, Geländer) fallen dort
+auf einen dichten Fleck zusammen und bleiben erhalten; vereinzelte Streupunkte bleiben vereinzelt.
+
+- Rasterfilter, Zellgröße `--denoise-cell` (Standard 0.03 m): für jeden Punkt werden die Punkte in der eigenen
+  und den 8 Nachbarzellen gezählt (ohne den Punkt selbst). Weniger als `--denoise-min` (Standard 3) → Rauschen.
+  Die 3x3-Nachbarschaft vermeidet die Randeffekte einer reinen Zellbelegung (Quadtree).
+- Vollständig vektorisiert mit numpy, keine weitere Abhängigkeit: ca. 0.1 s für 1 Mio. Punkte.
+- Standard: **markieren** statt löschen. Spalte `noise` in der CSV, Layer `RAUSCHEN` in der DXF,
+  orange im PNG, `classification = 7` in der Ausgabe-LAZ. `--denoise-drop` entfernt die Punkte stattdessen.
+- Der JSON-Bericht (`denoise`) enthält Anzahl, Anteil, Laufzeit und die Perzentile 1/5/50 % der
+  Nachbarzahlen. Daran lassen sich die Parameter auf die Punktdichte abstimmen. Ebenfalls gezählt
+  werden Punkte, die im Eingangs-LAZ schon als Klasse 7/18 (Rauschen) markiert sind.
 
 ## Kontrollen
 Schienenpunkte QG ≈ ∓Gauge/2, HG ≈ 0 (1 mm); |R−L| ≈ Gauge; t·(R−L) ≈ 0; Azimut aus t ≈ `AzimuthAngle_rad`;
@@ -33,6 +48,6 @@ JSON-Bericht, optional LAZ mit X=QG, Y=HG, Z=s. Dazu `zusammenfassung.json` für
 ## Tests / Demo
 ```
 pytest
-python make_demo.py demo_daten && python verebnen.py demo_daten -o ausgabe --laz-out
+python make_demo.py demo_daten && python verebnen.py demo_daten -o ausgabe --laz-out --denoise
 ```
-`make_demo.py` erzeugt synthetische Querschnitte aus der Beispiel-Meta.
+`make_demo.py` erzeugt synthetische Querschnitte aus der Beispiel-Meta, inklusive verstreuter Rauschpunkte über dem Gleis.
