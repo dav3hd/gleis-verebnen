@@ -664,6 +664,21 @@ def collect_pairs(inputs: list[Path]) -> list[tuple[Path, Path]]:
     return pairs
 
 
+def write_summary(results: list[SectionResult], out_dir: Path) -> list[dict[str, Any]]:
+    """Kurzfassung aller Querschnitte als zusammenfassung.json; wird von CLI und GUI genutzt."""
+    summary = [{"name": r.name, "ok": r.ok, "error": r.error,
+                "station": r.report.get("station_m"), "alpha": r.report.get("alpha", {}).get("value_rad"),
+                "points": r.report.get("filter", {}).get("points_output"),
+                "noise": r.report.get("denoise", {}).get("noise_points"),
+                "engstellen": len((r.report.get("engstellen") or {}).get("objekte", []))
+                if r.report.get("engstellen") else None,
+                "failed_checks": [c["name"] for c in r.report.get("checks", []) if not c["ok"]]}
+               for r in results]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_json(out_dir / "zusammenfassung.json", {"sections": summary})
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Gleisquerschnitt (LAZ + .meta) in QG/HG verebnen")
     ap.add_argument("inputs", nargs="+", type=Path, help="Ordner, .meta- oder .laz-Dateien")
@@ -726,16 +741,7 @@ def main(argv: list[str] | None = None) -> int:
             log.error("%s: %s", m.name, exc)
             results.append(SectionResult(m.stem, False, error=str(exc)))
 
-    summary = [{"name": r.name, "ok": r.ok, "error": r.error,
-                "station": r.report.get("station_m"), "alpha": r.report.get("alpha", {}).get("value_rad"),
-                "points": r.report.get("filter", {}).get("points_output"),
-                "noise": r.report.get("denoise", {}).get("noise_points"),
-                "engstellen": len((r.report.get("engstellen") or {}).get("objekte", []))
-                if r.report.get("engstellen") else None,
-                "failed_checks": [c["name"] for c in r.report.get("checks", []) if not c["ok"]]}
-               for r in results]
-    opt.out_dir.mkdir(parents=True, exist_ok=True)
-    write_json(opt.out_dir / "zusammenfassung.json", {"sections": summary})
+    summary = write_summary(results, opt.out_dir)
     print(f"\n{'Querschnitt':<28}{'Punkte':>9}  {'α [rad]':>10}  {'Engst.':>6}  Status")
     for s in summary:
         status = "FEHLER: " + s["error"] if s["error"] else ("OK" if s["ok"] else "WARNUNG " + ",".join(s["failed_checks"]))

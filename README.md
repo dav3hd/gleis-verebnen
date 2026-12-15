@@ -8,7 +8,22 @@ ins gedrehte Gleiskoordinatensystem (QG/HG), bezogen auf die Station des Gleispu
 pip install -r requirements.txt
 ```
 
-## Aufruf
+## GUI
+```
+python gui.py            # oder unter Windows: start_gui.bat
+python gui.py <ordner>   # Ordner direkt laden
+```
+- **Eingabeordner wählen:** Alle Paare `<name>.meta` / `<name>.laz` mit gleichem Namen werden als Sektionen
+  gelistet. Dateien ohne Partner erscheinen rot mit Hinweis und werden übersprungen.
+- **Einstellungen links:** Verebnung, Rauschfilter, Engstellen (Profil als Rechteck oder Polygon-Datei),
+  Ausgaben. Die Einstellungen und der letzte Ordner werden beim Schließen gespeichert.
+- **Auswerten:** Alle angehakten Sektionen laufen im Hintergrund nacheinander. Ein Fehler in einer Sektion
+  stoppt den Stapel nicht. „Abbrechen“ hält nach der aktuellen Sektion an.
+- **Ergebnisse je Sektion** (Zeile anklicken): Kontrollplot, Engstellen-Tabelle (Seitenabstand, Einragtiefe,
+  Knoten), Kontrollen und Protokoll. Ausgabe standardmäßig in `<Eingabeordner>/auswertung`.
+- Die Auswertung nutzt denselben Rechenkern wie die Kommandozeile (`verebnen.process_pair`).
+
+## Aufruf (Kommandozeile)
 ```
 python verebnen.py <ordner | datei.meta | datei.laz ...> -o ausgabe \
     [--half-width 1.5] [--alpha-source meta|rails|cant] [--direction-source vector|angles] [--laz-out] \
@@ -70,7 +85,7 @@ JSON-Bericht, optional LAZ mit X=QG, Y=HG, Z=s. Dazu `zusammenfassung.json` für
 
 ## Tests / Demo
 ```
-pytest test_verebnen.py test_engstellen.py
+pytest test_verebnen.py test_engstellen.py test_gui.py
 python make_demo.py demo_daten && python verebnen.py demo_daten -o ausgabe --laz-out --denoise
 ```
 `make_demo.py` erzeugt synthetische Querschnitte aus der Beispiel-Meta, inklusive verstreuter Rauschpunkte über dem Gleis.
