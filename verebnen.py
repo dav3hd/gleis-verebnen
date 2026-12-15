@@ -242,6 +242,8 @@ def read_crs(las: Any) -> dict[str, Any]:
         crs = None
     if crs is not None:
         info["name"] = crs.name
+        if crs.is_engineering or crs.name in ("LENGTHUNIT", "unnamed", "unknown"):
+            info["name"] = "lokales System (LOCAL_CS/ENGCRS, kein Landeskoordinatensystem hinterlegt)"
         info["epsg"] = crs.to_epsg()
         info["wkt"] = crs.to_wkt()
     return info
