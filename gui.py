@@ -399,7 +399,8 @@ class MainWindow(QMainWindow):
         f.addRow("Profil-Datei:", r)
         self.eng_cell = _dspin(0.01, 0.002, 0.2, 0.005, 3)
         self.eng_simpl = _dspin(0.03, 0.001, 0.5, 0.005, 3)
-        self.eng_simpl.setToolTip("Generalisierung: max. Abweichung zur Objektseite (hinter die gemessene Kante). "
+        self.eng_simpl.setToolTip("Generalisierung: so weit darf die Linie VOR der gemessenen Kante (zum Gleis hin) "
+                                  "liegen; einspringende Ecken werden bis zu diesem Maß abgeschnitten. "
                                   "Größer = weniger Knoten; die Engstelle wird dadurch nicht kleiner.")
         self.eng_gap = _dspin(0.03, 0.0, 0.5, 0.01, 3)
         self.eng_dichte = _dspin(0.05, 0.0, 1.0, 0.01, 2, "")
@@ -416,8 +417,9 @@ class MainWindow(QMainWindow):
         f.addRow("Vereinfachung:", self.eng_simpl)
         self.eng_simpl_g = _dspin(0.0, 0.0, 0.2, 0.005, 3)
         self.eng_simpl_g.setSpecialValueText("auto (0,7 × Raster)")
-        self.eng_simpl_g.setToolTip("Generalisierung: max. Abweichung zur Gleisseite. Größer = weniger Knoten, die "
-                                    "Linie darf dann um diesen Betrag vor der gemessenen Kante liegen.")
+        self.eng_simpl_g.setToolTip("Generalisierung: so weit darf die Linie HINTER zum Gleis vorstehenden Messpunkten "
+                                    "liegen. Größer = weniger Knoten, aber die Engstelle wird um bis zu diesen Betrag "
+                                    "kleiner gezeichnet. Klein halten (auto = 0,7 × Raster).")
         f.addRow("  zur Gleisseite:", self.eng_simpl_g)
         self.eng_sicht = QCheckBox("nur vom Gleis sichtbare Kanten (Rückseiten/Hohlräume ignorieren)")
         self.eng_sicht.setChecked(True)
