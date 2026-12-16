@@ -220,3 +220,40 @@ def test_editor_punkte_setzen(app, tmp_path: Path, monkeypatch) -> None:
     assert len(ed.ks.knoten) == n - 1
     ed.geaendert = False
     ed.close()
+
+
+def test_speichern_mit_windows_kodierter_csv(tmp_path: Path) -> None:
+    """Unter Windows wurden Engstellen-CSVs in cp1252 geschrieben ('ß' = 0xDF); Speichern muss trotzdem gehen."""
+    import verebnen as V
+    from make_demo import make
+    make(tmp_path / "in", mast=True)
+    opt = V.Options(out_dir=tmp_path / "out", engstellen=True, write_dxf=False, write_png=False)
+    import engstellen as E
+    opt.eng_params = E.EngstellenParams()
+    meta = next((tmp_path / "in").glob("*.meta"))
+    res = V.process_pair(meta, meta.with_suffix(".laz"), opt)
+    csv = Path(res.report["outputs"]["engstellen"][0])
+    raw = csv.read_bytes()
+    assert "Maßgebender".encode("utf-8") in raw                    # jetzt immer UTF-8 geschrieben
+    csv.write_bytes(raw.decode("utf-8").encode("cp1252"))           # Altbestand wie unter Windows
+    assert b"Ma\xdfgebender" in csv.read_bytes()
+    nr = res.report["engstellen"]["objekte"][0]["nr"]
+    ks = K.KnotenSatz.aus_report_objekt(res.report["engstellen"]["objekte"][0])
+    ks.einfuegen_nach(0)
+    files = K.speichern(ks, res, nr)
+    assert csv in files
+    txt = csv.read_bytes().decode("utf-8")                         # wieder sauberes UTF-8
+    assert "Maßgebender Punkt" in txt and "manuell bearbeitet" in txt
+    assert len(np.loadtxt(csv, delimiter=",", comments="#")) == len(ks.knoten)
+
+
+def test_profil_und_meta_in_windows_kodierung(tmp_path: Path) -> None:
+    import engstellen as E
+    import verebnen as V
+    from make_demo import EXAMPLE_META
+    f = tmp_path / "profil.txt"
+    f.write_bytes("# Profil für Bahnsteig, Maße in m\n-2.6 0\n2.6 0\n2.6 5\n-2.6 5\n".encode("cp1252"))
+    assert len(E.load_profile(str(f))) == 4
+    m = tmp_path / "x.meta"
+    m.write_bytes(("# Gleis Süd\n" + EXAMPLE_META).encode("cp1252"))
+    assert V.parse_meta(m).track_name

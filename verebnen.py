@@ -69,12 +69,21 @@ class Meta:
 REQUIRED_KEYS = ("Chainage_m", "TrackCenter_m", "LeftRail_m", "RightRail_m", "DirectionVector_m")
 
 
+def lies_text(path: str | Path) -> str:
+    """Textdatei lesen: UTF-8 (mit/ohne BOM), sonst Windows-1252 (ältere/unter Windows erzeugte Dateien)."""
+    data = Path(path).read_bytes()
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
 def parse_meta(path_or_text: str | Path) -> Meta:
     """Liest eine .meta-Datei (oder deren Text). Kommentare mit '#' werden ignoriert."""
     src: Path | None = None
     if isinstance(path_or_text, Path) or (isinstance(path_or_text, str) and "=" not in path_or_text):
         src = Path(path_or_text)
-        text = src.read_text(encoding="utf-8-sig")
+        text = lies_text(src)
     else:
         text = str(path_or_text)
     raw: dict[str, str] = {}
@@ -331,7 +340,7 @@ def write_csv(path: Path, header: list[str], cols: dict[str, np.ndarray]) -> Non
         fmts.append("%.4f" if k in ("QG", "HG", "s") else "%d")
     data = np.column_stack([cols[k] for k in names])
     hdr = "\n".join(header) + "\n" + ",".join(names)
-    np.savetxt(path, data, delimiter=",", fmt=fmts, header=hdr, comments="# ")
+    np.savetxt(path, data, delimiter=",", fmt=fmts, header=hdr, comments="# ", encoding="utf-8")
 
 
 def write_dxf(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, rails_hg: np.ndarray,
@@ -454,7 +463,7 @@ def write_engstelle_csv(path: Path, meta: Meta, e: Any, eng: dict[str, Any], laz
             for ni, ((a, b), sv) in enumerate(zip(k, ks))]
     data = np.array(rows, dtype=np.float64).reshape(-1, 6)
     np.savetxt(path, data, delimiter=",", fmt=["%d", "%d", "%.4f", "%.4f", "%.4f", "%.4f"],
-               header="\n".join(hdr) + "\nKette,Knoten,QG,HG,s,Station", comments="# ")
+               header="\n".join(hdr) + "\nKette,Knoten,QG,HG,s,Station", comments="# ", encoding="utf-8")
 
 
 def write_json(path: Path, report: dict[str, Any]) -> None:

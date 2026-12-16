@@ -191,7 +191,8 @@ def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
     fn = Path(f"{stem}_E{nr:02d}.csv")
     hdr: list[str] = []
     if fn.exists():
-        for ln in fn.read_text(encoding="utf-8").splitlines():
+        from verebnen import lies_text
+        for ln in lies_text(fn).splitlines():
             if not ln.startswith("#"):
                 break
             if not ln.startswith("# Kette,") and not ln.startswith("# manuell bearbeitet"):
@@ -202,13 +203,14 @@ def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
     data = np.array([(komp[i], i + 1, q, h, s, station + s) for i, (q, h, s) in enumerate(ks.knoten)],
                     dtype=np.float64).reshape(-1, 6)
     np.savetxt(fn, data, delimiter=",", fmt=["%d", "%d", "%.4f", "%.4f", "%.4f", "%.4f"],
-               header="\n".join(hdr) + "\nKette,Knoten,QG,HG,s,Station", comments="# ")
+               header="\n".join(hdr) + "\nKette,Knoten,QG,HG,s,Station", comments="# ", encoding="utf-8")
     written.append(fn)
 
     fk = Path(f"{stem}_E{nr:02d}_kanten.csv")
     np.savetxt(fk, np.array([(k + 1, a + 1, b + 1) for k, (a, b) in enumerate(ks.kanten)],
                             dtype=np.int64).reshape(-1, 3),
-               delimiter=",", fmt="%d", header="Kante,Von,Bis (Knoten-Nr. wie in der .lue)", comments="# ")
+               delimiter=",", fmt="%d", header="Kante,Von,Bis (Knoten-Nr. wie in der .lue)", comments="# ",
+               encoding="utf-8")
     written.append(fk)
 
     # .lue

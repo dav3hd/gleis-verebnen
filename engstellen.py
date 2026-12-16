@@ -38,13 +38,13 @@ def rect_profile(half_width: float = 2.60, h_min: float = 0.00, h_max: float = 5
 def load_profile(path: str) -> np.ndarray:
     """Profilpolygon aus Textdatei: je Zeile 'QG HG' oder 'QG;HG' oder 'QG,HG', '#' = Kommentar."""
     rows = []
-    with open(path, encoding="utf-8-sig") as fh:
-        for line in fh:
-            line = line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            parts = line.replace(";", " ").replace(",", " ").split()
-            rows.append((float(parts[0]), float(parts[1])))
+    from verebnen import lies_text
+    for line in lies_text(path).splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.replace(";", " ").replace(",", " ").split()
+        rows.append((float(parts[0]), float(parts[1])))
     poly = np.array(rows, dtype=np.float64)
     if len(poly) < 3:
         raise ValueError(f"Profil {path}: mindestens 3 Punkte nötig")
