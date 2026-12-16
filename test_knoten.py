@@ -122,7 +122,8 @@ def test_editor_end_to_end(app, tmp_path: Path, monkeypatch) -> None:
     ed = w.knoten_bearbeiten(0)
     assert ed is not None and ed.res.eng_punkte is not None and len(ed.res.eng_punkte) > 100
     n0 = len(ed.ks.knoten)
-    assert ed.t_kn.rowCount() == n0 and ed.t_ka.rowCount() == len(ed.ks.kanten)
+    assert ed.t_kn.rowCount() == n0 and ed.ks.ist_kantenzug()
+    assert not hasattr(ed, "t_ka")
 
     ed.t_kn.item(0, 1).setText("2,123")            # Komma erlaubt
     assert ed.ks.knoten[0][0] == pytest.approx(2.123)
@@ -134,8 +135,8 @@ def test_editor_end_to_end(app, tmp_path: Path, monkeypatch) -> None:
     ed.knoten_einfuegen()
     assert len(ed.ks.knoten) == n0 + 1
     ed.waehle_knoten([0, n0])
-    ed.verbinden()
-    assert (0, n0) in ed.ks.kanten
+    ed.verbinden()                                 # nicht benachbart -> Hinweis, keine Kante
+    assert (0, n0) not in ed.ks.kanten and len(meldungen) == 2
     ed.waehle_knoten([n0])
     ed.einrasten()
     assert min(np.hypot(*(ed.res.eng_punkte - ed.ks.knoten[n0][:2]).T)) < 1e-9
@@ -147,7 +148,7 @@ def test_editor_end_to_end(app, tmp_path: Path, monkeypatch) -> None:
     kn = L.read_lue_knoten(out / "Gls4_km_26749.600_E01.lue")[0]
     ka = L.read_lue_kanten(out / "Gls4_km_26749.600_E01.lue")[0]
     assert len(kn) == n0 + 1 and kn[0][0] == pytest.approx(2.123)
-    assert (1, n0 + 1) in ka
+    assert (1, 2) in ka                            # eingefügter Knoten 2 im Zug
     assert len(L.read_lue_knoten(out / "engstellen_gesamt.lue")[0]) == n0 + 1
     csv = np.loadtxt(out / "Gls4_km_26749.600_E01.csv", delimiter=",", comments="#")
     assert len(csv) == n0 + 1 and csv[0, 2] == pytest.approx(2.123)
@@ -203,15 +204,16 @@ def test_editor_punkte_setzen(app, tmp_path: Path, monkeypatch) -> None:
     assert (1, 2) in ed.ks.kanten and ed.ausgewaehlte_knoten() == [2]
     klick(2.003, 1.002)                               # nahe Messpunkt -> eingerastet
     assert ed.ks.knoten[3][:2] == [2.0, 1.0] and (2, 3) in ed.ks.kanten
-    klick(1.6, 0.0)                                   # vorhandener Knoten 1 -> nur verbinden
-    assert len(ed.ks.knoten) == 4 and (0, 3) in ed.ks.kanten
+    klick(1.6, 0.0)                                   # vorhandener Knoten 1 (nicht Nachbar) -> Lage übernommen
+    assert len(ed.ks.knoten) == 5 and ed.ks.knoten[4][:2] == [1.6, 0.0] and (3, 4) in ed.ks.kanten
+    assert ed.ks.ist_kantenzug()
     klick(2.5, 2.0 - 0.6, button=3)                   # Rechtsklick: Linie beenden
     assert ed.ausgewaehlte_knoten() == []
     klick(2.5, 1.4)                                   # neue, freie Linie
-    assert len(ed.ks.knoten) == 5 and all(4 not in k for k in ed.ks.kanten)
+    assert len(ed.ks.knoten) == 6 and all(5 not in k for k in ed.ks.kanten)
     ed.c_snap.setChecked(False)
     klick(2.9, 1.4)
-    assert (4, 5) in ed.ks.kanten
+    assert (5, 6) in ed.ks.kanten
     n = len(ed.ks.knoten)
     ed.rueckgaengig()
     assert len(ed.ks.knoten) == n - 1
@@ -360,7 +362,7 @@ def test_block_einfuegen_und_auszug() -> None:
     assert pk == [ks.knoten[1], ks.knoten[2], ks.knoten[3]] and kk == [(0, 1), (1, 2)]
     neu = ks.block_einfuegen(0, [[9, 9, 0], [8, 8, 0]], [])
     assert neu == [1, 2] and ks.knoten[1][:2] == [9, 9]
-    assert ks.kanten == [(0, 3), (3, 4), (4, 5)]      # alte Kette verschoben, Block nicht verbunden
+    assert ks.kanten == [(0, 1), (2, 3), (3, 4), (4, 5)]  # eingespleißt, Block intern nicht verbunden
     neu = ks.block_einfuegen(None, [[7, 7], [6, 6], [5, 5]])
     assert neu == [6, 7, 8] and (6, 7) in ks.kanten and (7, 8) in ks.kanten and ks.knoten[6][2] == 0.0
 
@@ -390,7 +392,7 @@ def test_editor_kopieren_einfuegen_zoom(app, tmp_path: Path, monkeypatch) -> Non
     b.waehle_knoten([0])
     b.einfuegen()
     assert len(b.ks.knoten) == 4 and b.ks.knoten[1][:2] == [1.6, 0.3] and b.ks.knoten[2][:2] == [2.6, 0.4]
-    assert b.ks.kanten == [(0, 3), (1, 2)]            # kopierte Kante 1-2 übernommen, Rest verschoben
+    assert b.ks.kanten == [(0, 1), (1, 2), (2, 3)]    # Block in den Zug eingespleißt
     assert b.ausgewaehlte_knoten() == [1, 2]
     b.rueckgaengig()
     assert len(b.ks.knoten) == 2
@@ -474,3 +476,62 @@ def test_einfuegen_zwischen_markiertem_und_folgendem() -> None:
     ks = _kette(3)
     neu = ks.einfuegen_nach(2, (5.0, 5.0, 0.0))
     assert neu == 3 and ks.kanten == [(0, 1), (1, 2), (2, 3)]
+
+
+def test_als_kantenzug() -> None:
+    ks = _kette(4)
+    neu, h = ks.als_kantenzug()
+    assert neu.knoten == ks.knoten and neu.kanten == ks.kanten and h == []
+    ks = K.KnotenSatz([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], [(0, 3), (1, 3), (1, 2)])
+    neu, h = ks.als_kantenzug()
+    assert neu.ist_kantenzug() and len(neu.kanten) == 3 and [p[0] for p in neu.knoten] == [0, 3, 1, 2]
+    ring = K.KnotenSatz([[0, 0, 0], [1, 0, 0], [1, 1, 0]], [(0, 1), (1, 2), (0, 2)])
+    neu, h = ring.als_kantenzug()
+    assert neu.ist_kantenzug() and len(neu.knoten) == 4 and len(neu.kanten) == 3 and h
+
+
+def test_verschieben_umkehren_verbindung() -> None:
+    ks = _kette(5)                                    # 0-1-2-3-4
+    werte = [p[0] for p in ks.knoten]
+    assert ks.verschieben([1, 2], 1) == [2, 3]
+    assert [p[0] for p in ks.knoten] == [werte[i] for i in (0, 3, 1, 2, 4)] and ks.kanten == _kette(5).kanten
+    assert ks.verschieben([0], -1) == [0]            # am Anfang: nichts
+    ks = _kette(5)
+    ks.setze_verbindung(2, False)
+    assert not ks.verbunden(2) and ks.verbunden(1)
+    ks.setze_verbindung(2, True)
+    assert ks.kanten == _kette(5).kanten
+    ks.umkehren([1, 2, 3])
+    assert [p[0] for p in ks.knoten] == [werte[i] for i in (0, 3, 2, 1, 4)]
+
+
+def test_editor_reihenfolge(app) -> None:
+    from types import SimpleNamespace as NS
+
+    from PySide6.QtCore import Qt
+
+    import knoten_editor
+    res = NS(report={"station_m": 100.0, "name": "T",
+                     "engstellen": {"profil": [[-2.6, 0], [2.6, 0], [2.6, 5], [-2.6, 5]],
+                                    "objekte": [{"nr": 1, "seite": "rechts",
+                                                 "knoten": [[{"QG": 1.6 + i / 10, "HG": i / 10, "s": 0.0}
+                                                             for i in range(4)]]}]}},
+             lue_objekte=[], eng_punkte=None, lue_vorlage=None)
+    ed = knoten_editor.KnotenEditor(res, 1)
+    assert ed.t_kn.columnCount() == 5 and not (ed.t_kn.item(3, 4).flags() & Qt.ItemIsUserCheckable)
+    assert all(ed.t_kn.item(i, 4).checkState() == Qt.Checked for i in range(3))
+    ed.waehle_knoten([0])
+    ed.verschieben(1)
+    assert ed.ausgewaehlte_knoten() == [1] and ed.ks.knoten[1][:2] == [1.6, 0.0]
+    ed.rueckgaengig()
+    assert ed.ks.knoten[0][:2] == [1.6, 0.0]
+    ed.t_kn.item(1, 4).setCheckState(Qt.Unchecked)       # Zug zwischen 2 und 3 trennen
+    assert ed.ks.kanten == [(0, 1), (2, 3)]
+    ed.waehle_knoten([1, 2])
+    ed.verbinden(True)
+    assert ed.ks.kanten == [(0, 1), (1, 2), (2, 3)]
+    ed.waehle_knoten([0])
+    ed.umkehren()                                        # ganzer Zug
+    assert [p[0] for p in ed.ks.knoten] == pytest.approx([1.9, 1.8, 1.7, 1.6])
+    ed.geaendert = False
+    ed.close()

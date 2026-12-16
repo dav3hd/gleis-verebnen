@@ -114,13 +114,137 @@ class KnotenSatz:
         n = len(self.knoten)
         start = n if nach is None else nach + 1
         k = len(punkte)
+        # in einen durchgehenden Zug eingefügt: Block wird eingespleißt (vorher–Block–nachher)
+        spleissen = nach is not None and (nach, nach + 1) in self.kanten
+        if spleissen:
+            self.kanten.remove((nach, nach + 1))
         self.kanten = [(a + k * (a >= start), b + k * (b >= start)) for a, b in self.kanten]
         for j, p in enumerate(punkte):
             self.knoten.insert(start + j, [float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0])
         lokal = [(i, i + 1) for i in range(k - 1)] if kanten_lokal is None else kanten_lokal
         self.kanten += [(start + a, start + b) for a, b in lokal if 0 <= a < k and 0 <= b < k and a != b]
+        if spleissen:
+            self.kanten += [(nach, start), (start + k - 1, start + k)]
         self._aufraeumen()
         return list(range(start, start + k))
+
+    # ------------------------------------------------------------------ Kantenzug-Form
+    # Im Editor gilt: Kanten verbinden nur in der Tabelle aufeinanderfolgende Knoten (i, i+1). Die Reihenfolge
+    # ist damit der Kantenzug; eine fehlende Kante i–(i+1) trennt zwei Züge.
+    def ist_kantenzug(self) -> bool:
+        return all(b == a + 1 for a, b in self.kanten)
+
+    def als_kantenzug(self) -> tuple["KnotenSatz", list[str]]:
+        """Bringt beliebige Kanten in Kantenzug-Form. Bereits passende Sätze bleiben unverändert.
+        Verzweigungen und Ringe werden aufgelöst, indem der Knoten am Anfang des nächsten Zugs wiederholt wird.
+        Rückgabe: (neuer Satz, Hinweise)."""
+        if self.ist_kantenzug():
+            return self.kopie(), []
+        n = len(self.knoten)
+        nb: dict[int, list[int]] = {i: [] for i in range(n)}
+        for a, b in self.kanten:
+            nb[a].append(b)
+            nb[b].append(a)
+        offen = {_norm(a, b) for a, b in self.kanten}
+        zuege: list[list[int]] = []
+        besucht: set[int] = set()
+        hinweise: list[str] = []
+        for start0 in range(n):
+            if start0 in besucht:
+                continue
+            # Komponente
+            komp, stack = set(), [start0]
+            while stack:
+                x = stack.pop()
+                if x not in komp:
+                    komp.add(x)
+                    stack += nb[x]
+            besucht |= komp
+            while True:
+                kandidaten = [x for x in sorted(komp) if any(_norm(x, y) in offen for y in nb[x])]
+                if not kandidaten:
+                    break
+                grad1 = [x for x in kandidaten if sum(_norm(x, y) in offen for y in nb[x]) == 1]
+                x = (grad1 or kandidaten)[0]
+                zug = [x]
+                while True:
+                    weiter = sorted(y for y in nb[x] if _norm(x, y) in offen)
+                    if not weiter:
+                        break
+                    y = weiter[0]
+                    offen.discard(_norm(x, y))
+                    zug.append(y)
+                    x = y
+                zuege.append(zug)
+            if not any(start0 in z or any(k in z for k in komp) for z in zuege):
+                zuege.append([start0])                    # einzelner Knoten ohne Kante
+        neu = KnotenSatz()
+        gesehen: set[int] = set()
+        doppelt: list[int] = []
+        for zug in sorted(zuege, key=min):
+            start = len(neu.knoten)
+            for k in zug:
+                if k in gesehen:
+                    doppelt.append(k + 1)
+                gesehen.add(k)
+                neu.knoten.append(list(self.knoten[k]))
+            neu.kanten += [(i, i + 1) for i in range(start, len(neu.knoten) - 1)]
+        if doppelt:
+            hinweise.append("Verzweigung/Ring aufgelöst, Knoten doppelt: " + ", ".join(map(str, sorted(set(doppelt)))))
+        hinweise.append("Kanten in Kantenzug-Form gebracht, Knoten neu nummeriert")
+        return neu, hinweise
+
+    def verbunden(self, i: int) -> bool:
+        """Ist Knoten i mit dem nächsten (i+1) verbunden?"""
+        return (i, i + 1) in self.kanten
+
+    def setze_verbindung(self, i: int, an: bool) -> None:
+        if not 0 <= i < len(self.knoten) - 1:
+            return
+        if an and (i, i + 1) not in self.kanten:
+            self.kanten.append((i, i + 1))
+        elif not an and (i, i + 1) in self.kanten:
+            self.kanten.remove((i, i + 1))
+        self._aufraeumen()
+
+    def verschieben(self, indizes: list[int], richtung: int) -> list[int]:
+        """Verschiebt die Knoten um eine Position nach oben (-1) oder unten (+1) in der Reihenfolge.
+        Die Verbindungen bleiben an ihrer Position im Zug, die Knoten wandern also durch den Kantenzug.
+        Rückgabe: neue Indizes der verschobenen Knoten (unverändert, wenn am Rand)."""
+        sel = sorted(set(i for i in indizes if 0 <= i < len(self.knoten)))
+        if not sel or richtung not in (-1, 1):
+            return sel
+        if (richtung < 0 and sel[0] == 0) or (richtung > 0 and sel[-1] == len(self.knoten) - 1):
+            return sel
+        for i in (sel if richtung < 0 else sel[::-1]):
+            j = i + richtung
+            self.knoten[i], self.knoten[j] = self.knoten[j], self.knoten[i]
+        return [i + richtung for i in sel]
+
+    def umkehren(self, indizes: list[int]) -> list[int]:
+        """Kehrt die Reihenfolge jedes zusammenhängenden markierten Abschnitts um (samt Verbindungen darin).
+        Ein einzelner markierter Knoten steht für seinen ganzen Kantenzug."""
+        sel = sorted(set(i for i in indizes if 0 <= i < len(self.knoten)))
+        if len(sel) == 1:                                 # ganzer Zug des Knotens
+            a = b = sel[0]
+            while a > 0 and self.verbunden(a - 1):
+                a -= 1
+            while b < len(self.knoten) - 1 and self.verbunden(b):
+                b += 1
+            sel = list(range(a, b + 1))
+        bloecke: list[tuple[int, int]] = []
+        for i in sel:
+            if bloecke and i == bloecke[-1][1] + 1:
+                bloecke[-1] = (bloecke[-1][0], i)
+            else:
+                bloecke.append((i, i))
+        for a, b in bloecke:
+            self.knoten[a:b + 1] = self.knoten[a:b + 1][::-1]
+            innen = {(i, i + 1) for i in range(a, b)}
+            gespiegelt = {(a + b - 1 - i, a + b - i) for (i, _) in self.kanten if (i, i + 1) in innen and _ == i + 1}
+            self.kanten = [e for e in self.kanten if e not in innen] + sorted(gespiegelt)
+        self._aufraeumen()
+        return sel
 
     def auszug(self, indizes: list[int]) -> tuple[list[list[float]], list[tuple[int, int]]]:
         """Knoten (in Indexfolge) und die Kanten zwischen ihnen, neu nummeriert 0…k-1."""

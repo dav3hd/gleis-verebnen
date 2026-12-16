@@ -23,30 +23,41 @@ python gui.py <ordner>   # Ordner direkt laden
   Knoten), Kontrollen und Protokoll. Ausgabe standardmäßig in `<Eingabeordner>/auswertung`.
 - Die Auswertung nutzt denselben Rechenkern wie die Kommandozeile (`verebnen.process_pair`).
 - **Knoten-Editor** (Reiter Engstellen → „Knoten bearbeiten …“ oder Doppelklick auf eine Engstelle):
-  eigenes Fenster mit Knotentabelle (Nr, QG, HG, s), Kantentabelle (Nr, Von, Bis) und Kontrollgrafik mit den
-  Messpunkten des Schnitts.
+  eigenes Fenster mit Kantenzug-Tabelle und Kontrollgrafik mit den Messpunkten des Schnitts.
+  - **Kantenzug-Modell:** Die Reihenfolge der Tabellenzeilen ist die Reihenfolge im Kantenzug. Kanten gibt es
+    nur zwischen aufeinanderfolgenden Zeilen; die Spalte „→ nächster“ zeigt per Haken, ob Zeile i mit Zeile
+    i+1 verbunden ist. Ohne Haken endet ein Zug, die nächste Zeile beginnt einen neuen (in der Grafik grün
+    umrandet). Eine eigene Kantentabelle gibt es daher nicht mehr.
+  - Beim Öffnen werden ältere Sätze mit beliebigen Kanten in diese Form gebracht. Verzweigungen und Ringe
+    werden aufgelöst, indem der betroffene Knoten am Anfang des nächsten Zugs wiederholt wird (Hinweis in
+    der Infozeile).
   - Werte direkt in der Tabelle ändern (Komma oder Punkt).
+  - *▲ / ▼* (Alt+↑ / Alt+↓): markierte Knoten in der Reihenfolge verschieben. Die Haken bleiben an ihrer
+    Position, d. h. der Knoten wandert im Zug.
+  - *Umkehren*: Reihenfolge der markierten Knoten umkehren; ein einzelner markierter Knoten steht für seinen
+    ganzen Zug (z. B. damit ein Zug am Gleis beginnt).
+  - *Verbinden / Trennen*: Kanten zwischen markierten aufeinanderfolgenden Zeilen setzen bzw. entfernen; bei
+    einer einzelnen Zeile zur nächsten. Nicht benachbarte Knoten zuerst mit ▲/▼ nebeneinander bringen.
   - *Knoten einfügen*: hinter dem markierten Knoten. Liegt dort eine Kante, wird sie in der Mitte geteilt.
   - *Knoten löschen*: Die Nachbarn werden auf Wunsch verbunden.
-  - *Verbinden*: zwei markierte Knoten mit einer neuen Kante verbinden. *Kante löschen* entfernt eine Kante.
-    Von/Bis lassen sich in der Kantentabelle auch direkt ändern.
   - *Einrasten*: markierte Knoten auf den nächsten Messpunkt setzen.
   - Grafik: Klick wählt einen Knoten, Strg+Klick mehrere, Ziehen verschiebt. Doppelklick setzt einen neuen
     Knoten. Zoom und Verschieben über die Werkzeugleiste.
   - **Einfügen nach dem markierten Knoten** (Knopf, Doppelklick, „Punkte setzen“): Der neue Knoten kommt
-    zwischen den markierten und den folgenden Knoten; die alte Kante wird durch zwei neue ersetzt. „Folgend“
-    ist der über eine Kante verbundene Nachbar (bevorzugt die nächste Nummer). Am Kettenende wird der neue
-    Knoten nur angehängt. Der Knopf setzt ihn in die Mitte der Kante, Klicks an die Klickstelle.
+    zwischen den markierten und den folgenden Knoten; die alte Kante wird durch zwei neue ersetzt. Am Zugende
+    wird der neue Knoten nur angehängt. Der Knopf setzt ihn in die Mitte der Kante, Klicks an die Klickstelle.
   - **„Punkte setzen“ (Zeichenmodus):** Jeder Klick in die Grafik setzt einen Knoten und verbindet ihn mit dem
     vorherigen. Eine gepunktete Vorschau-Linie zeigt die nächste Kante. Ein Klick auf einen vorhandenen
-    Knoten verbindet dorthin bzw. setzt die Linie dort fort. Rechtsklick beendet die Linie, der nächste Klick
+    Knoten setzt die Linie dort fort (ohne Markierung), verbindet ihn, wenn er in der Tabelle direkt
+    benachbart ist, und übernimmt sonst seine Lage als neuen Knoten im Zug (z. B. Ring schließen). Rechtsklick beendet die Linie, der nächste Klick
     beginnt eine neue. Esc beendet den Modus. Mit „an Messpunkt einrasten“ springt ein Klick bis 15 Pixel
     neben einem Messpunkt auf diesen. Neue Knoten liegen in der Profilebene (s = 0).
   - **Kopieren/Einfügen:** Strg+C kopiert die markierten Knoten samt der Kanten zwischen ihnen; Strg+V (im
-    selben oder einem anderen Editor-Fenster) fügt sie hinter dem markierten Knoten ein, mit denselben Kanten.
+    selben oder einem anderen Editor-Fenster) fügt sie hinter dem markierten Knoten ein, mit denselben Kanten; ein durchgehender
+    Zug wird dabei aufgetrennt und der Block eingespleißt.
     Text aus Excel oder einer Engstellen-CSV geht auch: je Zeile `QG HG [s]`, `Nr QG HG s` oder die sechs
     CSV-Spalten, getrennt durch Tabulator, Semikolon oder Leerzeichen, Dezimalkomma erlaubt; solche Zeilen
-    werden als Kette verbunden. Eingefügte Knoten werden nicht automatisch an vorhandene angeschlossen.
+    werden als Kette verbunden.
   - **Mausrad:** Zoom um den Mauszeiger; „Zurück“/„Home“ der Werkzeugleiste stellen die Ansicht wieder her.
   - Rückgängig (Strg+Z), Zurücksetzen.
   - *Speichern* überschreibt `_E01.csv`, `_E01.lue` und `engstellen_gesamt.lue` und schreibt

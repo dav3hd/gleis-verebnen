@@ -1,8 +1,8 @@
 """Knoten-Editor: Knoten und Kanten einer Engstelle als Tabelle bearbeiten, mit Kontrollgrafik.
 
 - Knotentabelle (Nr, QG, HG, s): Werte direkt ändern (Komma oder Punkt).
-- Kantentabelle (Nr, Von, Bis): Knotennummern ändern.
-- Knoten einfügen / löschen, zwei markierte Knoten mit neuer Kante verbinden, Kanten löschen.
+- Die Reihenfolge der Zeilen ist der Kantenzug; Spalte „→ nächster“ = Kante zur nächsten Zeile.
+- Knoten einfügen / löschen, ▲/▼ verschieben (Alt+↑/↓), Umkehren, Verbinden/Trennen.
 - Grafik: Klick wählt den nächsten Knoten (Strg = hinzufügen), Ziehen verschiebt ihn,
   Doppelklick setzt einen neuen Knoten nach dem markierten (zwischen ihm und dem folgenden).
 - Zeichenmodus „Punkte setzen“: jeder Klick setzt einen Knoten und verbindet ihn mit dem vorherigen;
@@ -62,8 +62,10 @@ class KnotenEditor(QDialog):
         self.seite = obj["seite"]
         self.neu = bool(obj.get("neu")) and "bearbeitet" not in obj
         lo = next((x for x in res.lue_objekte if getattr(x, "nr", None) == nr), None)
-        self.ks = (K.KnotenSatz.aus_lue_objekt(lo, self.station) if lo is not None and "knoten_bearbeitet" not in obj
-                   else K.KnotenSatz.aus_report_objekt(obj))
+        ks = (K.KnotenSatz.aus_lue_objekt(lo, self.station) if lo is not None and "knoten_bearbeitet" not in obj
+              else K.KnotenSatz.aus_report_objekt(obj))
+        # Im Editor ist die Tabellenreihenfolge der Kantenzug (Kanten nur zwischen aufeinanderfolgenden Zeilen)
+        self.ks, self.umbau_hinweise = ks.als_kantenzug()
         self.original = self.ks.kopie()
         self.profil = np.array(rep["engstellen"]["profil"])
         self.punkte = res.eng_punkte
@@ -78,6 +80,9 @@ class KnotenEditor(QDialog):
         self.resize(980, 600)
         self._build()
         self._refresh(view=True)
+        if self.umbau_hinweise:
+            self.info.setText(self.info.text() + '<br><span style="color:#9a6700">' + " · ".join(self.umbau_hinweise)
+                              + "</span>")
         if self.neu:
             self.setWindowTitle(f"Neue Engstelle E{nr:02d} – {rep['name']}")
             self.b_setzen.setChecked(True)
@@ -90,11 +95,17 @@ class KnotenEditor(QDialog):
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.addWidget(QLabel(f"<b>Knoten</b> (QG rechts positiv, km = {self.station:.3f} + s)"))
-        self.t_kn = QTableWidget(0, 4)
-        self.t_kn.setHorizontalHeaderLabels(["Nr", "QG [m]", "HG [m]", "s [m]"])
+        kopf = QLabel(f"<b>Kantenzug</b> – Zeilenfolge = Reihenfolge im Zug "
+                      f"(QG rechts positiv, km = {self.station:.3f} + s)")
+        kopf.setWordWrap(True)
+        ll.addWidget(kopf)
+        self.t_kn = QTableWidget(0, 5)
+        self.t_kn.setHorizontalHeaderLabels(["Nr", "QG [m]", "HG [m]", "s [m]", "→ nächster"])
+        self.t_kn.horizontalHeaderItem(4).setToolTip("Haken = Kante zum Knoten in der nächsten Zeile; "
+                                                     "ohne Haken endet der Kantenzug hier")
         self.t_kn.verticalHeader().setVisible(False)
         self.t_kn.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.t_kn.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.t_kn.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.t_kn.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.t_kn.itemChanged.connect(self._kn_changed)
@@ -107,16 +118,37 @@ class KnotenEditor(QDialog):
         self.b_ins.clicked.connect(self.knoten_einfuegen)
         self.b_del = QPushButton("Knoten löschen")
         self.b_del.clicked.connect(self.knoten_loeschen)
-        self.b_con = QPushButton("Verbinden")
-        self.b_con.setToolTip("Zwei markierte Knoten mit einer neuen Kante verbinden")
-        self.b_con.clicked.connect(self.verbinden)
         self.b_snap = QPushButton("Einrasten")
         self.b_snap.setToolTip("Markierte Knoten auf den nächsten Messpunkt setzen")
         self.b_snap.clicked.connect(self.einrasten)
         self.b_snap.setEnabled(self.punkte is not None and len(self.punkte) > 0)
-        for b in (self.b_ins, self.b_del, self.b_con, self.b_snap):
+        for b in (self.b_ins, self.b_del, self.b_snap):
             r.addWidget(b)
         ll.addLayout(r)
+        r1 = QHBoxLayout()
+        self.b_hoch = QPushButton("▲")
+        self.b_hoch.setToolTip("Markierte Knoten in der Reihenfolge eine Position nach vorn (Alt+↑)")
+        self.b_hoch.clicked.connect(lambda: self.verschieben(-1))
+        self.b_runter = QPushButton("▼")
+        self.b_runter.setToolTip("Markierte Knoten in der Reihenfolge eine Position nach hinten (Alt+↓)")
+        self.b_runter.clicked.connect(lambda: self.verschieben(1))
+        self.b_umk = QPushButton("Umkehren")
+        self.b_umk.setToolTip("Reihenfolge der markierten Knoten umkehren; ein einzelner markierter Knoten steht "
+                              "für seinen ganzen Kantenzug")
+        self.b_umk.clicked.connect(self.umkehren)
+        self.b_con = QPushButton("Verbinden")
+        self.b_con.setToolTip("Markierte aufeinanderfolgende Knoten verbinden; ein einzelner wird mit dem nächsten "
+                              "verbunden")
+        self.b_con.clicked.connect(lambda: self.verbinden(True))
+        self.b_trenn = QPushButton("Trennen")
+        self.b_trenn.setToolTip("Kanten zwischen markierten aufeinanderfolgenden Knoten entfernen; ein einzelner "
+                                "wird vom nächsten getrennt")
+        self.b_trenn.clicked.connect(lambda: self.verbinden(False))
+        for b in (self.b_hoch, self.b_runter):
+            b.setFixedWidth(34)
+        for b in (self.b_hoch, self.b_runter, self.b_umk, self.b_con, self.b_trenn):
+            r1.addWidget(b)
+        ll.addLayout(r1)
         r2 = QHBoxLayout()
         self.b_copy = QPushButton("Kopieren (Strg+C)")
         self.b_copy.setToolTip("Markierte Knoten samt der Kanten zwischen ihnen in die Zwischenablage")
@@ -132,19 +164,6 @@ class KnotenEditor(QDialog):
         self.c_nb.setChecked(True)
         ll.addWidget(self.c_nb)
 
-        ll.addWidget(QLabel("<b>Kanten</b>"))
-        self.t_ka = QTableWidget(0, 3)
-        self.t_ka.setHorizontalHeaderLabels(["Nr", "Von", "Bis"])
-        self.t_ka.verticalHeader().setVisible(False)
-        self.t_ka.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.t_ka.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.t_ka.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.t_ka.itemChanged.connect(self._ka_changed)
-        self.t_ka.itemSelectionChanged.connect(lambda: self._draw(view=False))
-        ll.addWidget(self.t_ka, 2)
-        self.b_kdel = QPushButton("Kante löschen")
-        self.b_kdel.clicked.connect(self.kanten_loeschen)
-        ll.addWidget(self.b_kdel)
         split.addWidget(left)
 
         right = QWidget()
@@ -159,8 +178,9 @@ class KnotenEditor(QDialog):
         self.b_setzen = QPushButton("Punkte setzen")
         self.b_setzen.setCheckable(True)
         self.b_setzen.setToolTip("Zeichenmodus: jeder Klick in die Grafik setzt einen Knoten und verbindet ihn mit "
-                                 "dem vorherigen (bzw. dem markierten). Klick auf einen vorhandenen Knoten verbindet "
-                                 "dorthin. Rechtsklick: Linie beenden. Esc: Modus beenden.")
+                                 "dem vorherigen (bzw. dem markierten). Klick auf einen vorhandenen Knoten: Nachbar -> verbinden, "
+                                 "sonst wird seine Lage übernommen (z. B. Ring schließen). Rechtsklick: Linie "
+                                 "beenden. Esc: Modus beenden.")
         self.b_setzen.toggled.connect(self._setzen_umschalten)
         self.c_snap = QCheckBox("an Messpunkt einrasten")
         self.c_snap.setChecked(self.punkte is not None and len(self.punkte) > 0)
@@ -210,7 +230,8 @@ class KnotenEditor(QDialog):
         QShortcut(QKeySequence.Paste, self, activated=self.einfuegen)
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=lambda: self.b_setzen.setChecked(False))
         QShortcut(QKeySequence.Delete, self.t_kn, activated=self.knoten_loeschen)
-        QShortcut(QKeySequence.Delete, self.t_ka, activated=self.kanten_loeschen)
+        QShortcut(QKeySequence(Qt.ALT | Qt.Key_Up), self, activated=lambda: self.verschieben(-1))
+        QShortcut(QKeySequence(Qt.ALT | Qt.Key_Down), self, activated=lambda: self.verschieben(1))
 
     # ------------------------------------------------------------------ Hilfen
     def _merken(self) -> None:
@@ -220,9 +241,6 @@ class KnotenEditor(QDialog):
 
     def ausgewaehlte_knoten(self) -> list[int]:
         return sorted({i.row() for i in self.t_kn.selectionModel().selectedRows()})
-
-    def ausgewaehlte_kanten(self) -> list[int]:
-        return sorted({i.row() for i in self.t_ka.selectionModel().selectedRows()})
 
     def waehle_knoten(self, idx: list[int]) -> None:
         self.t_kn.clearSelection()
@@ -238,7 +256,8 @@ class KnotenEditor(QDialog):
     def _refresh(self, view: bool = False, auswahl: list[int] | None = None) -> None:
         self._refreshing = True
         sel = self.ausgewaehlte_knoten() if auswahl is None else auswahl
-        self.t_kn.setRowCount(len(self.ks.knoten))
+        n = len(self.ks.knoten)
+        self.t_kn.setRowCount(n)
         for i, (q, h, s) in enumerate(self.ks.knoten):
             for c, v in enumerate((str(i + 1), f"{q:.3f}", f"{h:.3f}", f"{s:.3f}")):
                 it = QTableWidgetItem(v)
@@ -246,14 +265,14 @@ class KnotenEditor(QDialog):
                 if c == 0:
                     it.setFlags(it.flags() & ~Qt.ItemIsEditable)
                 self.t_kn.setItem(i, c, it)
-        self.t_ka.setRowCount(len(self.ks.kanten))
-        for k, (a, b) in enumerate(self.ks.kanten):
-            for c, v in enumerate((str(k + 1), str(a + 1), str(b + 1))):
-                it = QTableWidgetItem(v)
-                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if c == 0:
-                    it.setFlags(it.flags() & ~Qt.ItemIsEditable)
-                self.t_ka.setItem(k, c, it)
+            it = QTableWidgetItem("")
+            if i < n - 1:
+                it.setFlags((it.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsEditable)
+                it.setCheckState(Qt.Checked if self.ks.verbunden(i) else Qt.Unchecked)
+                it.setToolTip(f"Kante {i + 1} – {i + 2}")
+            else:
+                it.setFlags(it.flags() & ~Qt.ItemIsEditable & ~Qt.ItemIsUserCheckable)
+            self.t_kn.setItem(i, 4, it)
         self._refreshing = False
         self.waehle_knoten(sel)
         hinweise = self.ks.pruefen()
@@ -261,7 +280,8 @@ class KnotenEditor(QDialog):
         if self.ks.knoten:
             q = np.array(self.ks.knoten)[:, 0]
             seite = "rechts" if q.min() >= 0 else "links" if q.max() <= 0 else "überspannend"
-        txt = (f"{len(self.ks.knoten)} Knoten, {len(self.ks.kanten)} Kanten · Seite {seite} · "
+        zuege = len(self.ks.knoten) - len(self.ks.kanten) if self.ks.knoten else 0
+        txt = (f"{len(self.ks.knoten)} Knoten, {len(self.ks.kanten)} Kanten, {zuege} Kantenzug/-züge · Seite {seite} · "
                + ("Speichern schreibt CSV, Kanten-CSV, JSON, engstellen.kor und .lue" if self.mit_lue
                   else "Speichern schreibt CSV, Kanten-CSV, JSON und engstellen.kor"))
         if self.geaendert:
@@ -282,10 +302,13 @@ class KnotenEditor(QDialog):
             pr = np.vstack([self.profil, self.profil[:1]])
             ax.plot(pr[:, 0], pr[:, 1], "--", c="tab:red", lw=0.8)
         kn = np.array(self.ks.knoten).reshape(-1, 3)
-        sel_k = set(self.ausgewaehlte_kanten())
-        for k, (a, b) in enumerate(self.ks.kanten):
-            ax.plot(kn[[a, b], 0], kn[[a, b], 1], "-", c="tab:orange" if k in sel_k else "tab:blue",
-                    lw=3 if k in sel_k else 1.5, zorder=3)
+        for a, b in self.ks.kanten:
+            ax.plot(kn[[a, b], 0], kn[[a, b], 1], "-", c="tab:blue", lw=1.5, zorder=3)
+        # Laufrichtung: Anfang jedes Kantenzugs grün markieren
+        if len(kn):
+            anf = [i for i in range(len(kn)) if (i == 0 or not self.ks.verbunden(i - 1)) and self.ks.verbunden(i)]
+            if anf:
+                ax.plot(kn[anf, 0], kn[anf, 1], "s", mfc="none", mec="tab:green", ms=10, mew=1.5, zorder=5)
         if len(kn):
             sel = self.ausgewaehlte_knoten()
             ax.plot(kn[:, 0], kn[:, 1], "o", c="tab:blue", ms=5, zorder=4)
@@ -317,6 +340,11 @@ class KnotenEditor(QDialog):
         if self._refreshing:
             return
         i, c = it.row(), it.column()
+        if c == 4:                                       # Haken „→ nächster“
+            self._merken()
+            self.ks.setze_verbindung(i, it.checkState() == Qt.Checked)
+            self._refresh(auswahl=self.ausgewaehlte_knoten())
+            return
         try:
             v = _zahl(it.text())
             old = self.ks.kopie()
@@ -326,21 +354,6 @@ class KnotenEditor(QDialog):
         except ValueError:
             QMessageBox.warning(self, self.windowTitle(), f"Ungültige Zahl: {it.text()!r}")
         self._refresh(auswahl=[i])
-
-    def _ka_changed(self, it: QTableWidgetItem) -> None:
-        if self._refreshing:
-            return
-        k = it.row()
-        try:
-            von = int(self.t_ka.item(k, 1).text()) - 1
-            bis = int(self.t_ka.item(k, 2).text()) - 1
-            old = self.ks.kopie()
-            self.ks.kante_setzen(k, von, bis)
-            self.undo.append(old)
-            self.geaendert = True
-        except ValueError as exc:
-            QMessageBox.warning(self, self.windowTitle(), f"Kante ungültig: {exc}")
-        self._refresh()
 
     # ------------------------------------------------------------------ Aktionen
     def knoten_einfuegen(self) -> None:
@@ -357,26 +370,42 @@ class KnotenEditor(QDialog):
         self.ks.loeschen(sel, self.c_nb.isChecked())
         self._refresh(auswahl=[min(sel[0], len(self.ks.knoten) - 1)] if self.ks.knoten else [])
 
-    def verbinden(self) -> None:
+    def verbinden(self, an: bool = True) -> None:
+        """Kanten zwischen markierten aufeinanderfolgenden Zeilen setzen (an) bzw. entfernen; bei einer
+        einzelnen markierten Zeile zur nächsten."""
         sel = self.ausgewaehlte_knoten()
-        if len(sel) != 2:
-            QMessageBox.information(self, self.windowTitle(), "Bitte genau zwei Knoten markieren.")
+        if not sel:
             return
-        old = self.ks.kopie()
-        if self.ks.verbinden(*sel):
-            self.undo.append(old)
-            self.geaendert = True
-        else:
-            QMessageBox.information(self, self.windowTitle(), f"Kante {sel[0] + 1}–{sel[1] + 1} existiert bereits.")
+        luecken = [i for i in sel if i + 1 in sel] if len(sel) > 1 else [sel[0]]
+        luecken = [i for i in luecken if i < len(self.ks.knoten) - 1]
+        if not luecken:
+            QMessageBox.information(self, self.windowTitle(),
+                                    "Verbunden werden nur in der Tabelle aufeinanderfolgende Knoten. Bitte die "
+                                    "Reihenfolge mit ▲/▼ anpassen.")
+            return
+        self._merken()
+        for i in luecken:
+            self.ks.setze_verbindung(i, an)
         self._refresh(auswahl=sel)
 
-    def kanten_loeschen(self) -> None:
-        sel = self.ausgewaehlte_kanten()
+    def verschieben(self, richtung: int) -> None:
+        sel = self.ausgewaehlte_knoten()
+        if not sel:
+            return
+        old = self.ks.kopie()
+        neu = self.ks.verschieben(sel, richtung)
+        if neu != sel:
+            self.undo.append(old)
+            self.geaendert = True
+        self._refresh(auswahl=neu)
+
+    def umkehren(self) -> None:
+        sel = self.ausgewaehlte_knoten()
         if not sel:
             return
         self._merken()
-        self.ks.kanten_loeschen(sel)
-        self._refresh()
+        neu = self.ks.umkehren(sel)
+        self._refresh(auswahl=neu)
 
     def einrasten(self) -> None:
         sel = self.ausgewaehlte_knoten()
@@ -548,13 +577,19 @@ class KnotenEditor(QDialog):
         sel = self.ausgewaehlte_knoten()
         vorher = sel[-1] if len(sel) == 1 else None
         i = self._naechster(ev)
-        if i is not None:                                # vorhandener Knoten: verbinden bzw. Linie dort beginnen
-            if vorher is not None and vorher != i:
-                old = self.ks.kopie()
-                if self.ks.verbinden(vorher, i):
-                    self.undo.append(old)
-                    self.geaendert = True
-            self._refresh(auswahl=[i])
+        if i is not None:
+            if vorher is None or vorher == i:            # Linie an diesem Knoten (weiter-)führen
+                self._refresh(auswahl=[i])
+                return
+            if abs(vorher - i) == 1:                     # Nachbar in der Reihenfolge: nur verbinden
+                self._merken()
+                self.ks.setze_verbindung(min(vorher, i), True)
+                self._refresh(auswahl=[i])
+                return
+            # anderer Knoten (z. B. Ring schließen): Lage als neuer Knoten im Zug übernehmen
+            self._merken()
+            neu = self.ks.einfuegen_nach(vorher, tuple(self.ks.knoten[i]))
+            self._refresh(auswahl=[neu])
             return
         x, y = self._klickpunkt(ev)
         self._merken()
