@@ -38,6 +38,12 @@ python gui.py <ordner>   # Ordner direkt laden
     Knoten verbindet dorthin bzw. setzt die Linie dort fort. Rechtsklick beendet die Linie, der nächste Klick
     beginnt eine neue. Esc beendet den Modus. Mit „an Messpunkt einrasten“ springt ein Klick bis 15 Pixel
     neben einem Messpunkt auf diesen. Neue Knoten liegen in der Profilebene (s = 0).
+  - **Kopieren/Einfügen:** Strg+C kopiert die markierten Knoten samt der Kanten zwischen ihnen; Strg+V (im
+    selben oder einem anderen Editor-Fenster) fügt sie hinter dem markierten Knoten ein, mit denselben Kanten.
+    Text aus Excel oder einer Engstellen-CSV geht auch: je Zeile `QG HG [s]`, `Nr QG HG s` oder die sechs
+    CSV-Spalten, getrennt durch Tabulator, Semikolon oder Leerzeichen, Dezimalkomma erlaubt; solche Zeilen
+    werden als Kette verbunden. Eingefügte Knoten werden nicht automatisch an vorhandene angeschlossen.
+  - **Mausrad:** Zoom um den Mauszeiger; „Zurück“/„Home“ der Werkzeugleiste stellen die Ansicht wieder her.
   - Rückgängig (Strg+Z), Zurücksetzen.
   - *Speichern* überschreibt `_E01.csv`, `_E01.lue` und `engstellen_gesamt.lue` und schreibt
     `_E01_kanten.csv` (Kante, Von, Bis). Im JSON-Bericht stehen `knoten_bearbeitet`/`kanten_bearbeitet`;

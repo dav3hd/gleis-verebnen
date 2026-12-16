@@ -94,6 +94,31 @@ class KnotenSatz:
             self.kanten = [(a - (a > i), b - (b > i)) for a, b in self.kanten]
         self._aufraeumen()
 
+    def block_einfuegen(self, nach: int | None, punkte: list[list[float]],
+                        kanten_lokal: list[tuple[int, int]] | None = None) -> list[int]:
+        """Fügt mehrere Knoten hinter Index `nach` ein (None: am Ende). `kanten_lokal` verbindet die
+        eingefügten Knoten untereinander (Indizes 0…k-1); None = als Kette in Reihenfolge.
+        Rückgabe: Indizes der neuen Knoten."""
+        if not punkte:
+            return []
+        n = len(self.knoten)
+        start = n if nach is None else nach + 1
+        k = len(punkte)
+        self.kanten = [(a + k * (a >= start), b + k * (b >= start)) for a, b in self.kanten]
+        for j, p in enumerate(punkte):
+            self.knoten.insert(start + j, [float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0])
+        lokal = [(i, i + 1) for i in range(k - 1)] if kanten_lokal is None else kanten_lokal
+        self.kanten += [(start + a, start + b) for a, b in lokal if 0 <= a < k and 0 <= b < k and a != b]
+        self._aufraeumen()
+        return list(range(start, start + k))
+
+    def auszug(self, indizes: list[int]) -> tuple[list[list[float]], list[tuple[int, int]]]:
+        """Knoten (in Indexfolge) und die Kanten zwischen ihnen, neu nummeriert 0…k-1."""
+        idx = sorted(set(i for i in indizes if 0 <= i < len(self.knoten)))
+        pos = {i: j for j, i in enumerate(idx)}
+        return ([list(self.knoten[i]) for i in idx],
+                [(pos[a], pos[b]) for a, b in self.kanten if a in pos and b in pos])
+
     def verbinden(self, i: int, j: int) -> bool:
         """Neue Kante i–j; False, wenn sie schon existiert oder ungültig ist."""
         n = len(self.knoten)
@@ -167,6 +192,53 @@ class KnotenSatz:
         return {"knoten_bearbeitet": [{"Nr": i + 1, "QG": q, "HG": h, "s": s}
                                       for i, (q, h, s) in enumerate(self.knoten)],
                 "kanten_bearbeitet": [[a + 1, b + 1] for a, b in self.kanten]}
+
+
+def _zahl(text: str) -> float:
+    return float(text.strip().replace(",", "."))
+
+
+def als_text(punkte: list[list[float]]) -> str:
+    """Knoten als Text für die Zwischenablage: QG, HG, s je Zeile, tabulatorgetrennt (auch für Excel)."""
+    return "".join(f"{q:.4f}\t{h:.4f}\t{s:.4f}\n" for q, h, s in punkte)
+
+
+def text_zu_punkten(text: str) -> list[list[float]]:
+    """Liest Knoten aus Text (Zwischenablage, Excel, CSV der Engstellen).
+
+    Trennung Tabulator, Semikolon, Komma (nur bei Dezimalpunkt) oder Leerzeichen; Dezimalkomma erlaubt.
+    Spalten: 2 = QG HG · 3 = QG HG s · 4 = Nr QG HG s · 6 = Kette Knoten QG HG s Station (Engstellen-CSV).
+    Kopf- und Kommentarzeilen werden übersprungen."""
+    out: list[list[float]] = []
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if "\t" in ln:
+            f = ln.split("\t")
+        elif ";" in ln:
+            f = ln.split(";")
+        elif "," in ln and "." in ln:
+            f = ln.split(",")
+        else:
+            f = ln.split()
+        f = [x for x in (x.strip() for x in f) if x]
+        try:
+            v = [_zahl(x) for x in f]
+        except ValueError:
+            continue                                   # Kopfzeile o. Ä.
+        if len(v) == 2:
+            out.append([v[0], v[1], 0.0])
+        elif len(v) == 3:
+            out.append(v)
+        elif len(v) == 4:
+            out.append(v[1:])
+        elif len(v) == 6:
+            out.append(v[2:5])
+        else:
+            raise ValueError(f"Zeile mit {len(v)} Werten nicht erkannt: {ln!r} "
+                             "(erwartet QG HG [s], Nr QG HG s oder Engstellen-CSV)")
+    return out
 
 
 def _norm(a: int, b: int) -> tuple[int, int]:

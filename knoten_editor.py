@@ -8,6 +8,8 @@
 - Zeichenmodus „Punkte setzen“: jeder Klick setzt einen Knoten und verbindet ihn mit dem vorherigen;
   Klick auf einen vorhandenen Knoten verbindet dorthin; Rechtsklick beendet die Linie; optional Einrasten
   auf den nächsten Messpunkt.
+- Strg+C / Strg+V: Knoten (mit ihren Kanten) zwischen Engstellen kopieren; auch Text aus Excel/CSV.
+- Mausrad: Zoom um den Mauszeiger.
 - Rückgängig (Strg+Z), Zurücksetzen, Speichern (CSV, Kanten-CSV, .lue, JSON).
 """
 from __future__ import annotations
@@ -27,6 +29,10 @@ from PySide6.QtWidgets import (
 import knoten as K
 
 PICK_PX = 10          # Fangradius in Pixeln für Klick auf Knoten
+ZOOM_FAKTOR = 1.25    # je Mausrad-Raste
+
+# Kanten der zuletzt im Editor kopierten Knoten (die Zwischenablage selbst enthält nur Text)
+_ABLAGE: dict[str, Any] = {"text": None, "kanten": None}
 
 
 def _zahl(text: str) -> float:
@@ -100,6 +106,17 @@ class KnotenEditor(QDialog):
         for b in (self.b_ins, self.b_del, self.b_con, self.b_snap):
             r.addWidget(b)
         ll.addLayout(r)
+        r2 = QHBoxLayout()
+        self.b_copy = QPushButton("Kopieren (Strg+C)")
+        self.b_copy.setToolTip("Markierte Knoten samt der Kanten zwischen ihnen in die Zwischenablage")
+        self.b_copy.clicked.connect(self.kopieren)
+        self.b_paste = QPushButton("Einfügen (Strg+V)")
+        self.b_paste.setToolTip("Knoten aus der Zwischenablage hinter dem markierten Knoten einfügen – aus einer "
+                                "anderen Engstelle, aus Excel oder aus einer Engstellen-CSV")
+        self.b_paste.clicked.connect(self.einfuegen)
+        r2.addWidget(self.b_copy)
+        r2.addWidget(self.b_paste)
+        ll.addLayout(r2)
         self.c_nb = QCheckBox("beim Löschen Nachbarknoten verbinden")
         self.c_nb.setChecked(True)
         ll.addWidget(self.c_nb)
@@ -151,6 +168,7 @@ class KnotenEditor(QDialog):
         self.canvas.mpl_connect("button_press_event", self._press)
         self.canvas.mpl_connect("motion_notify_event", self._motion)
         self.canvas.mpl_connect("button_release_event", self._release)
+        self.canvas.mpl_connect("scroll_event", self._scroll)
         split.addWidget(right)
         split.setSizes([400, 580])
         lay.addWidget(split, 1)
@@ -175,6 +193,8 @@ class KnotenEditor(QDialog):
         bar.addWidget(b_close)
         lay.addLayout(bar)
         QShortcut(QKeySequence.Undo, self, activated=self.rueckgaengig)
+        QShortcut(QKeySequence.Copy, self, activated=self.kopieren)
+        QShortcut(QKeySequence.Paste, self, activated=self.einfuegen)
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=lambda: self.b_setzen.setChecked(False))
         QShortcut(QKeySequence.Delete, self.t_kn, activated=self.knoten_loeschen)
         QShortcut(QKeySequence.Delete, self.t_ka, activated=self.kanten_loeschen)
@@ -356,6 +376,38 @@ class KnotenEditor(QDialog):
             self.ks.knoten[i][0], self.ks.knoten[i][1] = map(float, self.punkte[j])
         self._refresh(auswahl=sel)
 
+    def kopieren(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        sel = self.ausgewaehlte_knoten()
+        if not sel:
+            return
+        punkte, kanten = self.ks.auszug(sel)
+        text = K.als_text(punkte)
+        QApplication.clipboard().setText(text)
+        _ABLAGE.update(text=text, kanten=kanten)
+        self.info.setText(self.info.text() + f"<br>{len(punkte)} Knoten kopiert ({len(kanten)} Kanten)")
+
+    def einfuegen(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        text = QApplication.clipboard().text()
+        try:
+            punkte = K.text_zu_punkten(text)
+        except ValueError as exc:
+            QMessageBox.warning(self, self.windowTitle(), f"Einfügen nicht möglich:\n{exc}")
+            return
+        if not punkte:
+            QMessageBox.information(self, self.windowTitle(), "Die Zwischenablage enthält keine Knoten "
+                                    "(erwartet je Zeile QG HG [s]).")
+            return
+        # aus einem Editor kopiert: dessen Kanten übernehmen, sonst als Kette verbinden
+        kanten = _ABLAGE["kanten"] if text == _ABLAGE["text"] else None
+        sel = self.ausgewaehlte_knoten()
+        self._merken()
+        neu = self.ks.block_einfuegen(sel[-1] if sel else None, punkte, kanten)
+        self._refresh(auswahl=neu)
+        self.info.setText(self.info.text() + f"<br>{len(neu)} Knoten eingefügt (Nr. {neu[0] + 1}–{neu[-1] + 1}), "
+                          "noch nicht mit vorhandenen Knoten verbunden")
+
     def rueckgaengig(self) -> None:
         if self.undo:
             self.ks = self.undo.pop()
@@ -406,6 +458,21 @@ class KnotenEditor(QDialog):
         i = int(np.argmin(d))
         return i if d[i] <= PICK_PX else None
 
+    def _scroll(self, ev: Any) -> None:
+        """Mausrad: Zoom um den Mauszeiger (hoch = hinein)."""
+        if ev.inaxes is not self.ax or ev.xdata is None:
+            return
+        f = 1 / ZOOM_FAKTOR if ev.button == "up" else ZOOM_FAKTOR
+        f = f ** max(1, abs(int(getattr(ev, "step", 1) or 1)))
+        x0, x1 = self.ax.get_xlim()
+        y0, y1 = self.ax.get_ylim()
+        if self.toolbar._nav_stack() is None:
+            self.toolbar.push_current()                      # Ausgangsansicht für „Zurück“/„Home“ merken
+        self.ax.set_xlim(ev.xdata - (ev.xdata - x0) * f, ev.xdata + (x1 - ev.xdata) * f)
+        self.ax.set_ylim(ev.ydata - (ev.ydata - y0) * f, ev.ydata + (y1 - ev.ydata) * f)
+        self.toolbar.push_current()
+        self.canvas.draw_idle()
+
     def _setzen_umschalten(self, an: bool) -> None:
         if an and self.toolbar.mode:                     # Zoom/Pan der Werkzeugleiste ausschalten
             (self.toolbar.pan if "pan" in str(self.toolbar.mode) else self.toolbar.zoom)()
@@ -413,10 +480,10 @@ class KnotenEditor(QDialog):
         if an:
             self.hilfe.setText("<b>Punkte setzen:</b> Klick = neuer Knoten, verbunden mit dem markierten · "
                                "Klick auf vorhandenen Knoten = dorthin verbinden · Rechtsklick = Linie beenden · "
-                               "Esc = Modus beenden")
+                               "Mausrad = Zoom · Esc = Modus beenden")
         else:
             self.hilfe.setText("Klick: Knoten wählen (Strg: mehrere) · Ziehen: verschieben · "
-                               "Doppelklick: neuer Knoten · „Punkte setzen“: mehrere Punkte nacheinander klicken")
+                               "Doppelklick: neuer Knoten · Mausrad: Zoom · „Punkte setzen“: mehrere Punkte nacheinander klicken")
         if self._gummi is not None:
             self._gummi.set_data([], [])
             self.canvas.draw_idle()

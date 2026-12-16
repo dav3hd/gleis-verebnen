@@ -340,3 +340,82 @@ def test_engstelle_loeschen_und_neu_in_gui(app, tmp_path: Path, monkeypatch) -> 
     o = json.loads((out / f"{stem}.json").read_text(encoding="utf-8"))["engstellen"]["objekte"][0]
     assert o["nr"] == 2 and o["einragtiefe_m"] == pytest.approx(0.40, abs=1e-6) and o["seite"] == "rechts"
     w.close()
+
+
+def test_text_zu_punkten() -> None:
+    assert K.text_zu_punkten("1.5\t0.3\t0.1\n2.0\t0.4\t0\n") == [[1.5, 0.3, 0.1], [2.0, 0.4, 0.0]]
+    assert K.text_zu_punkten("QG;HG\n1,5;0,3\n") == [[1.5, 0.3, 0.0]]                 # Excel deutsch
+    assert K.text_zu_punkten("3\t1,5\t0,3\t0,1") == [[1.5, 0.3, 0.1]]                # mit Nr
+    csv = "# Gleis: X\n# Kette,Knoten,QG,HG,s,Station\n1,1,2.6000,1.0000,0.0100,100.0100\n"
+    assert K.text_zu_punkten(csv) == [[2.6, 1.0, 0.01]]                               # Engstellen-CSV
+    assert K.text_zu_punkten("1.5 0.3") == [[1.5, 0.3, 0.0]]
+    assert K.text_zu_punkten("irgendein Text") == []
+    with pytest.raises(ValueError):
+        K.text_zu_punkten("1\t2\t3\t4\t5")
+
+
+def test_block_einfuegen_und_auszug() -> None:
+    ks = _kette(4)                                    # 0-1-2-3
+    pk, kk = ks.auszug([3, 1, 2])
+    assert pk == [ks.knoten[1], ks.knoten[2], ks.knoten[3]] and kk == [(0, 1), (1, 2)]
+    neu = ks.block_einfuegen(0, [[9, 9, 0], [8, 8, 0]], [])
+    assert neu == [1, 2] and ks.knoten[1][:2] == [9, 9]
+    assert ks.kanten == [(0, 3), (3, 4), (4, 5)]      # alte Kette verschoben, Block nicht verbunden
+    neu = ks.block_einfuegen(None, [[7, 7], [6, 6], [5, 5]])
+    assert neu == [6, 7, 8] and (6, 7) in ks.kanten and (7, 8) in ks.kanten and ks.knoten[6][2] == 0.0
+
+
+def test_editor_kopieren_einfuegen_zoom(app, tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace as NS
+
+    from matplotlib.backend_bases import MouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    import knoten_editor
+    monkeypatch.setattr(knoten_editor.QMessageBox, "information", lambda *a, **k: None)
+
+    def res_mit(knoten: list) -> NS:
+        return NS(report={"station_m": 100.0, "name": "T",
+                          "engstellen": {"profil": [[-2.6, 0], [2.6, 0], [2.6, 5], [-2.6, 5]],
+                                         "objekte": [{"nr": 1, "seite": "rechts",
+                                                      "knoten": [[{"QG": q, "HG": h, "s": 0.0}
+                                                                  for q, h in knoten]]}]}},
+                  lue_objekte=[], eng_punkte=None, lue_vorlage=None)
+
+    a = knoten_editor.KnotenEditor(res_mit([(1.6, 0.0), (1.6, 0.3), (2.6, 0.4)]), 1)
+    b = knoten_editor.KnotenEditor(res_mit([(-2.0, 1.0), (-2.0, 2.0)]), 1)
+    a.waehle_knoten([1, 2])
+    a.kopieren()
+    assert QApplication.clipboard().text().splitlines()[0] == "1.6000\t0.3000\t0.0000"
+    b.waehle_knoten([0])
+    b.einfuegen()
+    assert len(b.ks.knoten) == 4 and b.ks.knoten[1][:2] == [1.6, 0.3] and b.ks.knoten[2][:2] == [2.6, 0.4]
+    assert b.ks.kanten == [(0, 3), (1, 2)]            # kopierte Kante 1-2 übernommen, Rest verschoben
+    assert b.ausgewaehlte_knoten() == [1, 2]
+    b.rueckgaengig()
+    assert len(b.ks.knoten) == 2
+    QApplication.clipboard().setText("QG;HG\n2,1;3,0\n2,2;3,1\n2,3;3,2\n")       # z. B. aus Excel
+    b.waehle_knoten([])
+    b.einfuegen()
+    assert len(b.ks.knoten) == 5 and (2, 3) in b.ks.kanten and (3, 4) in b.ks.kanten
+    QApplication.clipboard().setText("kein Inhalt")
+    b.einfuegen()
+    assert len(b.ks.knoten) == 5
+
+    # Mausrad-Zoom um den Mauszeiger
+    a.show()
+    app.processEvents()
+    a.ax.set_xlim(0, 4)
+    a.ax.set_ylim(-1, 3)
+    a.canvas.draw()
+    x, y = a.ax.transData.transform((1.0, 1.0))
+    MouseEvent("scroll_event", a.canvas, x, y, button="up", step=1)._process()
+    x0, x1 = a.ax.get_xlim()
+    assert x1 - x0 == pytest.approx(4 / 1.25) and x0 == pytest.approx(1 - 1 / 1.25)
+    MouseEvent("scroll_event", a.canvas, x, y, button="down", step=1)._process()
+    assert a.ax.get_xlim() == pytest.approx((0, 4))
+    a._draw()                                          # Neuzeichnen behält den Zoom
+    assert a.ax.get_xlim() == pytest.approx((0, 4))
+    for e in (a, b):
+        e.geaendert = False
+        e.close()
