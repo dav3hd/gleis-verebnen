@@ -837,9 +837,9 @@ def parser(add_help: bool = True) -> argparse.ArgumentParser:
     ap.add_argument("--kor-nur-engstellen", action="store_true", help=".kor: Profile ohne Engstelle weglassen")
     ap.add_argument("--lue-objektart", default=None, help="Objektart im .lue-Kopf (Standard: aus der Vorlage)")
     ap.add_argument("--eng-vereinfachung", type=float, default=0.03,
-                    help="Generalisierung: max. Abweichung zur Objektseite [m] (Standard 0.03)")
+                    help="Generalisierung: Linie darf so weit vor der Kante liegen, einspringende Ecken [m] (Standard 0.03)")
     ap.add_argument("--eng-vereinfachung-gleis", type=float, default=None,
-                    help="Generalisierung: max. Abweichung zur Gleisseite [m] (Standard 0,7 x Rasterweite)")
+                    help="Generalisierung: Linie darf so weit hinter vorstehenden Punkten liegen, macht die Engstelle kleiner [m] (Standard 0,7 x Rasterweite)")
     ap.add_argument("--eng-alle-kanten", action="store_true",
                     help="auch verdeckte Kanten (Rückseiten, Hohlräume) zeichnen; Standard: nur vom Gleis sichtbare")
     ap.add_argument("--eng-luecke", type=float, default=0.03,

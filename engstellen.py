@@ -59,8 +59,8 @@ class EngstellenParams:
     min_pts: int = 2           # Mindestpunkte je belegter Zelle
     close_r: float = 0.03      # Lücken schließen bis zu diesem Radius [m]
     min_obj_pts: int = 20      # kleinere Objekte gelten als Rest-Rauschen
-    simplify: float = 0.03     # Generalisierung: max. Abweichung zur Objektseite [m]
-    simplify_gleisseite: float | None = None  # max. Abweichung zur Gleisseite [m]; None = 0,7 · cell
+    simplify: float = 0.03     # Generalisierung: Linie darf so weit VOR der Kante liegen (einspringende Ecken) [m]
+    simplify_gleisseite: float | None = None  # Linie darf so weit HINTER vorstehenden Punkten liegen [m]; None = 0,7 · cell
     snap_max: float = 0.03     # max. Einrastabstand Knoten -> Messpunkt [m]
     min_einragtiefe: float = 0.01   # Objekte, die weniger tief einragen, sind keine Engstelle [m]
     min_dichte_rel: float = 0.05    # Punkte mit weniger Nachbarn als dieser Anteil des Medians ignorieren
@@ -119,8 +119,10 @@ def _inside_depth(pts: np.ndarray, poly: np.ndarray) -> tuple[np.ndarray, np.nda
 def simplify_one_sided(pts: np.ndarray, free: np.ndarray, tol: float, eps: float) -> np.ndarray:
     """Douglas-Peucker mit unterschiedlicher Toleranz je Seite (Koordinaten in Rasterzellen, Zeile/Spalte).
 
-    Die vereinfachte Linie darf höchstens `eps` zur freien Seite (Gleisseite) und höchstens `tol` zur
-    Objektseite von der Originalkante abweichen. Damit liegt sie praktisch nie hinter der echten Kante,
+    Ein weggelassener Konturpunkt darf höchstens `eps` auf der freien Seite (Gleisseite) und höchstens `tol`
+    auf der Objektseite der vereinfachten Linie liegen. Die Linie liegt also höchstens `eps` hinter der echten
+    Kante (zum Gleis vorspringende Ecken werden kaum gekappt) und höchstens `tol` davor (einspringende Ecken werden
+    abgeschnitten). Mit kleinem `eps` liegt sie praktisch nie hinter der echten Kante,
     d. h. eine Engstelle wird durch die Generalisierung nicht kleiner. Rückgabe: Indizes der Knoten."""
     n = len(pts)
     if n <= 2:

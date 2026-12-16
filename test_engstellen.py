@@ -162,3 +162,33 @@ def test_verdeckte_rueckseite_wird_ignoriert() -> None:
     kn_alle = np.vstack(alle[0].ketten)
     assert np.any((kn_alle[:, 0] > 2.53) & (kn_alle[:, 1] < 3.9))  # ohne Sichtprüfung: Rückseite bei 2.54
     assert len(kn) < len(kn_alle)
+
+
+def test_generalisierung_richtung() -> None:
+    """Vereinfachung: Linie darf VOR der Kante liegen (einspringende Ecken); zur Gleisseite: HINTER vorstehenden
+    Punkten (Engstelle kleiner). Kante bei QG 1.80, Buckel 2,5 cm zum Gleis, Einbuchtung 2,5 cm vom Gleis weg."""
+    rng = np.random.default_rng(0)
+
+    def kante(h: np.ndarray) -> np.ndarray:
+        e = np.full_like(h, 1.8)
+        e[np.abs(h - 1.0) < 0.15] = 1.775
+        e[np.abs(h - 2.0) < 0.15] = 1.825
+        return e
+
+    h = rng.uniform(0.2, 3.0, 400_000)
+    q = rng.uniform(0, 0.6, h.size) + kante(h)
+    hh = np.linspace(0.5, 2.7, 3000)
+
+    def abweichung(**kw) -> tuple[int, float, float]:
+        k = E.detect(q, h, E.EngstellenParams(**kw))["engstellen"][0].ketten[0]
+        f = k[k[:, 0] < 1.9]
+        f = f[np.argsort(f[:, 1])]
+        lq = np.interp(hh, f[:, 1], f[:, 0])
+        return len(k), float((lq - kante(hh)).max()), float((kante(hh) - lq).max())
+
+    n0, hinter0, vor0 = abweichung()
+    assert hinter0 < 0.008 and 0.015 < vor0 < 0.03          # Standard: nur vor der Kante großzügig
+    n1, hinter1, _ = abweichung(simplify=0.01)
+    assert n1 > n0 and hinter1 < 0.008                       # kleinere Vereinfachung: Ecken bekommen Knoten
+    n2, hinter2, _ = abweichung(simplify_gleisseite=0.03)
+    assert n2 < n0 and hinter2 > 0.02                        # größere Gleisseite: Buckel gekappt, Engstelle kleiner

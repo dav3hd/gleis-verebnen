@@ -128,11 +128,14 @@ Verfahren (`engstellen.py`):
    damit Streupunkte über der Bahnsteigoberfläche keine Engstelle bilden. Lücken bis 3 cm werden geschlossen.
 2. Objekte = zusammenhängende belegte Bereiche; Objekte unter 20 Punkten gelten als Rest-Rauschen.
 3. Freien Raum vom Gleis aus fluten; seine Kontur ist die gleiszugewandte Kante aller Objekte.
-4. **Einseitige Generalisierung** (Douglas-Peucker): Zur Objektseite darf die Linie bis
-   `--eng-vereinfachung` (3 cm) abweichen, zur Gleisseite höchstens 0,7 Rasterzellen. Die generalisierte
-   Kante liegt also nie hinter der gemessenen, und die Engstelle wird nicht kleiner.
-   Zur Gleisseite gilt `--eng-vereinfachung-gleis` (Standard 0,7 Rasterzellen = 7 mm). Ein größerer Wert spart
-   viele Knoten, die Linie darf dann um diesen Betrag vor der gemessenen Kante liegen.
+4. **Einseitige Generalisierung** (Douglas-Peucker):
+   - `--eng-vereinfachung` (3 cm): So weit darf die Linie **vor** der gemessenen Kante liegen (zum Gleis hin).
+     Einspringende Ecken werden bis zu diesem Maß abgeschnitten. Das ist sicher, die Engstelle wird eher größer.
+     Sollen Ecken genauer getroffen werden: 0,01–0,015.
+   - `--eng-vereinfachung-gleis` (Standard 0,7 Rasterzellen = 7 mm): So weit darf die Linie **hinter** zum Gleis
+     vorstehenden Messpunkten liegen. Vorspringende Ecken und Buckel unter diesem Maß bekommen keinen Knoten.
+     Ein größerer Wert spart Knoten, **macht die Engstelle aber um bis zu diesen Betrag kleiner**. Zacken durch
+     Streupunkte besser mit `--eng-dichte` (0,1–0,2) oder `--denoise` vermeiden.
 5. **Nur sichtbare Kanten** (Standard): Es zählt nur freier Raum, der von der Gleisachse aus waagerecht ohne
    Hindernis erreichbar ist (mit 3 cm Toleranz für raue Kanten). Rückseiten von Masten/Signalen, die noch im
    Profil liegen, und Hohlräume in Gittermasten erzeugen so keine Knoten mehr. `--eng-alle-kanten` schaltet das ab.
@@ -154,8 +157,10 @@ Rauschpunkte aus `--denoise` werden nicht verwendet.
 | Vereinfachung 5 cm, Gleisseite 2 cm | 10 + 3 | 7 / 3 | Median 12–22 mm |
 | ohne Sichtprüfung (alter Stand), Standard | 102 + 7 | 11 / 5 | |
 
-Für Signale und Masten (manuell ca. 10–15 Knoten) empfiehlt sich Vereinfachung 0,05 m und zur Gleisseite
-0,02 m. Rasterweite und Lückenschluss erst danach erhöhen, sie vergröbern auch die Lage der Kante.
+Für Signale und Masten (manuell ca. 10–15 Knoten) reduziert Vereinfachung 0,05 m und zur Gleisseite 0,02 m die
+Knoten stark. Die Linie darf dann aber bis zu 2 cm hinter vorstehenden Messpunkten liegen, die Engstelle wird
+dort also bis zu 2 cm kleiner gezeichnet. Wer das nicht will, lässt „zur Gleisseite“ auf auto und erhöht nur die
+Vereinfachung. Rasterweite und Lückenschluss erst danach erhöhen, sie vergröbern auch die Lage der Kante.
 
 ### `.kor`-Ausgabe (Standard, `engstellen.kor`)
 Alle ausgewerteten Profile eines Laufs stehen in einer ASCII-Datei, eine Zeile je Punkt:
