@@ -95,7 +95,7 @@ def test_invalid_profile_settings(app: QApplication, settings: QtCore.QSettings)
         w.build_options()
     w.close()                                   # speichert die ungültigen Werte …
     w2 = gui.MainWindow(settings)               # … beim nächsten Start werden sie zurückgesetzt
-    assert (w2.pr_hmin.value(), w2.pr_hmax.value()) == (0.05, 5.00)
+    assert (w2.pr_hmin.value(), w2.pr_hmax.value()) == (0.00, 5.00)
     w2.build_options()
     w2.close()
 
@@ -116,4 +116,30 @@ def test_default_settings_are_valid(app: QApplication, settings: QtCore.QSetting
     w = gui.MainWindow(settings)
     opt = w.build_options()
     assert opt.engstellen and opt.denoise and opt.half_width is None
+    assert opt.eng_modus == "schnitt" and opt.eng_schnitt == pytest.approx(0.25)
+    assert opt.eng_params.simplify == pytest.approx(0.03) and opt.lue_vorlage is None
+    assert len(opt.eng_params.profile) == 8          # gestuftes Profil (Schienenbereich ausgeblendet)
+    w.close()
+
+
+def test_gui_lue_ausgabe(app: QApplication, settings: QtCore.QSettings, tmp_path: Path) -> None:
+    from test_lue import _vorlage
+    src = tmp_path / "in"
+    make(src, "Sek_A", mast=True)
+    w = gui.MainWindow(settings)
+    w.load_folder(src)
+    w.g_eng.setChecked(True)
+    w.o_png.setChecked(False)
+    w.lue_file.setText(str(_vorlage(tmp_path / "v.lue")))
+    w.lue_art.setText("Mast")
+    w.start()
+    _wait(app, w)
+    out = src / "auswertung"
+    assert (out / "Gls4_km_26749.600_E01.lue").exists()
+    assert (out / "engstellen_gesamt.lue").exists()
+    kopf = (out / "engstellen_gesamt.lue").read_text(encoding="cp1252").splitlines()[0]
+    assert "Mast" in kopf
+    w.lue_file.setText(str(tmp_path / "fehlt.lue"))
+    with pytest.raises(ValueError):
+        w.build_options()
     w.close()

@@ -438,10 +438,12 @@ def write_engstelle_csv(path: Path, meta: Meta, e: Any, eng: dict[str, Any], laz
         f"Max. Einrastabstand Knoten -> Messpunkt: {e.einrastabstand_max * 1000:.1f} mm",
         f"Quelle: {laz_path}",
     ] + ([f"Hinweis: {e.hinweis}"] if e.hinweis else [])
-    rows = [(ki + 1, ni + 1, a, b) for ki, k in enumerate(e.ketten) for ni, (a, b) in enumerate(k)]
-    data = np.array(rows, dtype=np.float64).reshape(-1, 4)
-    np.savetxt(path, data, delimiter=",", fmt=["%d", "%d", "%.4f", "%.4f"],
-               header="\n".join(hdr) + "\nKette,Knoten,QG,HG", comments="# ")
+    ks_all = e.ketten_s or [np.zeros(len(k)) for k in e.ketten]
+    rows = [(ki + 1, ni + 1, a, b, sv, meta.chainage + sv) for ki, (k, ks) in enumerate(zip(e.ketten, ks_all))
+            for ni, ((a, b), sv) in enumerate(zip(k, ks))]
+    data = np.array(rows, dtype=np.float64).reshape(-1, 6)
+    np.savetxt(path, data, delimiter=",", fmt=["%d", "%d", "%.4f", "%.4f", "%.4f", "%.4f"],
+               header="\n".join(hdr) + "\nKette,Knoten,QG,HG,s,Station", comments="# ")
 
 
 def write_json(path: Path, report: dict[str, Any]) -> None:
@@ -474,6 +476,10 @@ class Options:
     denoise_drop: bool = False
     engstellen: bool = False
     eng_params: Any = None   # engstellen.EngstellenParams
+    eng_modus: str = "schnitt"     # 'schnitt': nur |s| <= eng_schnitt; 'huelle': ganze Sektion
+    eng_schnitt: float = 0.25      # halbe Schnittbreite um die Station [m]
+    lue_vorlage: Path | None = None  # Vorlage-.lue; ohne Vorlage keine .lue-Ausgabe
+    lue_objektart: str | None = None
 
 
 @dataclass
@@ -482,6 +488,7 @@ class SectionResult:
     ok: bool
     report: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    lue_objekte: list[Any] = field(default_factory=list)
 
 
 def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult:
@@ -545,9 +552,16 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
     if opt.engstellen:
         import engstellen as E
         sel = np.ones(n_out, dtype=bool) if noise is None else ~noise   # Rauschpunkte nicht verwenden
+        if opt.eng_modus == "schnitt":
+            sel &= np.abs(s) <= opt.eng_schnitt
+        elif opt.eng_modus != "huelle":
+            raise ValueError(f"unbekannter Engstellen-Modus {opt.eng_modus!r}")
         t0 = time.perf_counter()
-        eng = E.detect(qg[sel], hg[sel], opt.eng_params)
-        log.info("Engstellen: %d Objekt(e) ragen in das Bezugsprofil (%d Objekte im Fenster, %.2f s)",
+        eng = E.detect(qg[sel], hg[sel], opt.eng_params, s=s[sel])
+        eng["modus"] = opt.eng_modus
+        eng["schnitt_m"] = opt.eng_schnitt if opt.eng_modus == "schnitt" else None
+        log.info("Engstellen (%s): %d Objekt(e) ragen in das Bezugsprofil (%d Objekte im Fenster, %.2f s)",
+                 f"Schnitt |s| <= {opt.eng_schnitt:.2f} m" if opt.eng_modus == "schnitt" else "Hülle ganze Sektion",
                  len(eng["engstellen"]), eng["objekte_gesamt"], time.perf_counter() - t0)
         for e in eng["engstellen"]:
             log.info("  E%02d %-12s Seitenabstand %.3f m (HG %+.3f), niedrigster Punkt HG %+.3f, "
@@ -596,6 +610,23 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
             fn = Path(f"{stem}_E{e.nr:02d}.csv")
             write_engstelle_csv(fn, meta, e, eng, laz_path)
             outputs["engstellen"].append(str(fn))
+    lue_objekte: list[Any] = []
+    if eng is not None and opt.lue_vorlage is not None and eng["engstellen"]:
+        import lue as LUE
+        vorlage = LUE.LueVorlage.from_file(opt.lue_vorlage)
+        half = (meta.f("SectionLength_m") / 2) if meta.get("SectionLength_m") else hw
+        outputs["lue"] = []
+        for e in eng["engstellen"]:
+            if sum(len(k) for k in e.ketten) < 2:
+                log.warning("E%02d: weniger als 2 Knoten, keine .lue", e.nr)
+                continue
+            obj = LUE.objekt_aus_engstelle(meta, frame, e, half, opt.lue_objektart)
+            fn = Path(f"{stem}_E{e.nr:02d}.lue")
+            LUE.write_lue(fn, [obj], vorlage)
+            lue_objekte.append(obj)
+            outputs["lue"].append(str(fn))
+            for hinweis in obj.hinweise:
+                log.warning("E%02d: %s", e.nr, hinweis)
 
     all_ok = all(c["ok"] for c in checks)
     report = {
@@ -617,6 +648,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
         "engstellen": None if eng is None else {
             "fenster": eng["fenster"], "profil": eng["profil"], "punkte_fenster": eng["punkte_fenster"],
             "objekte_gesamt": eng["objekte_gesamt"],
+            "modus": eng["modus"], "schnitt_m": eng["schnitt_m"],
             "parameter": {k: v for k, v in vars(opt.eng_params).items() if k != "profile"},
             "objekte": [e.to_dict() for e in eng["engstellen"]]},
         "rails_transformed": {"left": {"QG": rails_qg[0], "HG": rails_hg[0]},
@@ -630,7 +662,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
     write_json(Path(f"{stem}.json"), report)
     report["outputs"]["json"] = f"{stem}.json"
     log.info("Kontrollen: %s", "alle OK" if all_ok else "WARNUNGEN – siehe Bericht")
-    return SectionResult(name, all_ok, report)
+    return SectionResult(name, all_ok, report, lue_objekte=lue_objekte)
 
 
 def _alpha_alternatives(meta: Meta, frame: Frame) -> dict[str, float | None]:
@@ -679,6 +711,18 @@ def write_summary(results: list[SectionResult], out_dir: Path) -> list[dict[str,
     return summary
 
 
+def write_lue_gesamt(results: list[SectionResult], out_dir: Path, vorlage: Path | None) -> Path | None:
+    """Alle Engstellen eines Laufs in einer .lue (Objekt-Nr. fortlaufend, wie im DB-Beispiel)."""
+    objs = [o for r in results for o in r.lue_objekte]
+    if vorlage is None or not objs:
+        return None
+    import lue as LUE
+    fn = out_dir / "engstellen_gesamt.lue"
+    LUE.write_lue(fn, objs, LUE.LueVorlage.from_file(vorlage))
+    log.info("Gesamt-.lue mit %d Engstelle(n): %s", len(objs), fn)
+    return fn
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Gleisquerschnitt (LAZ + .meta) in QG/HG verebnen")
     ap.add_argument("inputs", nargs="+", type=Path, help="Ordner, .meta- oder .laz-Dateien")
@@ -703,11 +747,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profil", type=Path, default=None,
                     help="Bezugsprofil als Polygon-Datei (je Zeile 'QG HG'); Standard: Rechteck aus den folgenden Werten")
     ap.add_argument("--profil-halbbreite", type=float, default=2.60, help="Rechteckprofil |QG| [m] (Standard 2.60)")
-    ap.add_argument("--profil-hmin", type=float, default=0.05, help="Rechteckprofil Unterkante HG [m] (Standard 0.05)")
+    ap.add_argument("--profil-hmin", type=float, default=0.00,
+                    help="Profil-Unterkante HG außerhalb des Gleisbereichs [m] (Standard 0.00 = SOK)")
+    ap.add_argument("--profil-gleis-halbbreite", type=float, default=1.00,
+                    help="Gleisbereich |QG| < Wert mit eigener Unterkante [m] (Standard 1.00)")
+    ap.add_argument("--profil-hmin-gleis", type=float, default=0.05,
+                    help="Profil-Unterkante im Gleisbereich [m], blendet Schienen aus (Standard 0.05)")
     ap.add_argument("--profil-hmax", type=float, default=5.00, help="Rechteckprofil Oberkante HG [m] (Standard 5.00)")
     ap.add_argument("--eng-zelle", type=float, default=0.01, help="Rasterweite Engstellen [m] (Standard 0.01)")
-    ap.add_argument("--eng-vereinfachung", type=float, default=0.01,
-                    help="Douglas-Peucker-Toleranz für Knoten [m] (Standard 0.01)")
+    ap.add_argument("--eng-modus", choices=("schnitt", "huelle"), default="schnitt",
+                    help="schnitt: Kante im Schnitt an der Station (Standard); huelle: Hülle über die ganze Sektion")
+    ap.add_argument("--eng-schnitt", type=float, default=0.25,
+                    help="halbe Schnittbreite um die Station für --eng-modus schnitt [m] (Standard 0.25)")
+    ap.add_argument("--eng-dichte", type=float, default=0.05,
+                    help="Streupunkte mit weniger Nachbarn als dieser Anteil des Medians ignorieren (Standard 0.05)")
+    ap.add_argument("--lue-vorlage", type=Path, default=None,
+                    help="Vorlage-.lue (DB-Format); damit wird je Engstelle eine .lue und eine Gesamt-.lue geschrieben")
+    ap.add_argument("--lue-objektart", default=None, help="Objektart im .lue-Kopf (Standard: aus der Vorlage)")
+    ap.add_argument("--eng-vereinfachung", type=float, default=0.03,
+                    help="Generalisierung: max. Abweichung zur Objektseite [m] (Standard 0.03)")
     ap.add_argument("--eng-luecke", type=float, default=0.03,
                     help="Lücken bis zu diesem Radius schließen [m] (Standard 0.03)")
     ap.add_argument("--no-dxf", action="store_true")
@@ -726,8 +784,11 @@ def main(argv: list[str] | None = None) -> int:
     if a.engstellen:
         import engstellen as E
         prof = E.load_profile(str(a.profil)) if a.profil else E.rect_profile(
-            a.profil_halbbreite, a.profil_hmin, a.profil_hmax)
+            a.profil_halbbreite, a.profil_hmin, a.profil_hmax, a.profil_gleis_halbbreite, a.profil_hmin_gleis)
+        opt.eng_modus, opt.eng_schnitt = a.eng_modus, a.eng_schnitt
+        opt.lue_vorlage, opt.lue_objektart = a.lue_vorlage, a.lue_objektart
         opt.eng_params = E.EngstellenParams(profile=prof, cell=a.eng_zelle, simplify=a.eng_vereinfachung,
+                                            min_dichte_rel=a.eng_dichte,
                                             close_r=a.eng_luecke)
     pairs = collect_pairs(a.inputs)
     if not pairs:
@@ -742,6 +803,7 @@ def main(argv: list[str] | None = None) -> int:
             results.append(SectionResult(m.stem, False, error=str(exc)))
 
     summary = write_summary(results, opt.out_dir)
+    write_lue_gesamt(results, opt.out_dir, opt.lue_vorlage)
     print(f"\n{'Querschnitt':<28}{'Punkte':>9}  {'α [rad]':>10}  {'Engst.':>6}  Status")
     for s in summary:
         status = "FEHLER: " + s["error"] if s["error"] else ("OK" if s["ok"] else "WARNUNG " + ",".join(s["failed_checks"]))

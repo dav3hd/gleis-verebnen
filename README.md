@@ -15,8 +15,8 @@ python gui.py <ordner>   # Ordner direkt laden
 ```
 - **Eingabeordner wählen:** Alle Paare `<name>.meta` / `<name>.laz` mit gleichem Namen werden als Sektionen
   gelistet. Dateien ohne Partner erscheinen rot mit Hinweis und werden übersprungen.
-- **Einstellungen links:** Verebnung, Rauschfilter, Engstellen (Profil als Rechteck oder Polygon-Datei),
-  Ausgaben. Die Einstellungen und der letzte Ordner werden beim Schließen gespeichert.
+- **Einstellungen links:** Verebnung, Rauschfilter, Engstellen (gestuftes Profil oder Polygon-Datei, Modus
+  Schnitt/Hülle, Generalisierung, LUE-Vorlage), Ausgaben. Die Einstellungen und der letzte Ordner werden beim Schließen gespeichert.
 - **Auswerten:** Alle angehakten Sektionen laufen im Hintergrund nacheinander. Ein Fehler in einer Sektion
   stoppt den Stapel nicht. „Abbrechen“ hält nach der aktuellen Sektion an.
 - **Ergebnisse je Sektion** (Zeile anklicken): Kontrollplot, Engstellen-Tabelle (Seitenabstand, Einragtiefe,
@@ -28,7 +28,10 @@ python gui.py <ordner>   # Ordner direkt laden
 python verebnen.py <ordner | datei.meta | datei.laz ...> -o ausgabe \
     [--half-width 1.5] [--alpha-source meta|rails|cant] [--direction-source vector|angles] [--laz-out] \
     [--denoise [--denoise-cell 0.03] [--denoise-min 3] [--denoise-drop]] \
-    [--engstellen [--profil datei.txt | --profil-halbbreite 2.60 --profil-hmin 0.05 --profil-hmax 5.00]]
+    [--engstellen [--profil datei.txt | --profil-halbbreite 2.60 --profil-hmin 0.00 --profil-hmax 5.00
+                   --profil-gleis-halbbreite 1.00 --profil-hmin-gleis 0.05]
+                  [--eng-modus schnitt|huelle] [--eng-schnitt 0.25] [--eng-vereinfachung 0.03]
+                  [--eng-dichte 0.05] [--lue-vorlage vorlage.lue [--lue-objektart Bstg]]]
 ```
 Ein Ordner wird im Batch-Modus verarbeitet (alle Paare `<name>.meta` / `<name>.laz`).
 
@@ -54,26 +57,52 @@ auf einen dichten Fleck zusammen und bleiben erhalten; vereinzelte Streupunkte b
   werden Punkte, die im Eingangs-LAZ schon als Klasse 7/18 (Rauschen) markiert sind.
 
 ## Engstellen (`--engstellen`)
-Als Engstelle gilt **jedes einzelne Objekt**, das mit mindestens einem Messpunkt in das Bezugsprofil einragt.
-Standard ist ein Rechteck |QG| ≤ 2,60 m, 0,05 m < HG ≤ 5,00 m (Profil + 10 cm). Mit `--profil` lässt sich
-ein beliebiges Polygon laden (je Zeile `QG HG`, Trennung Leerzeichen, `;` oder `,`).
+Als Engstelle gilt **jedes einzelne Objekt**, das in das Bezugsprofil einragt (Profil + 10 cm).
+Standard-Profil: |QG| ≤ 2,60 m, HG 0,00 … 5,00 m. Im Gleisbereich |QG| < 1,00 m beginnt es erst bei 0,05 m,
+damit die Schienen nicht als Engstelle zählen. Mit `--profil` lässt sich ein beliebiges Polygon laden
+(je Zeile `QG HG`, Trennung Leerzeichen, `;` oder `,`).
+
+**Modus** (`--eng-modus`):
+- `schnitt` (Standard): Es werden nur Punkte mit |s| ≤ `--eng-schnitt` (0,25 m) um die Station verwendet.
+  Das entspricht der manuellen Auswertung (Knoten-km ≈ Station). Personen oder Objekte, die woanders in der
+  10-m-Sektion stehen, werden dadurch nicht erfasst.
+- `huelle`: alle Punkte der Sektion (Hüllkurve).
 
 Verfahren (`engstellen.py`):
-1. Belegungsraster mit 1 cm Zellen im Analysefenster (Profil + 40 cm seitlich und oben), Lücken bis 3 cm schließen.
+1. Belegungsraster mit 1 cm Zellen im Analysefenster (Profil + 40 cm seitlich und oben).
+   Dünn besetzte Bereiche (weniger Nachbarn als `--eng-dichte` × Median, Standard 5 %) werden ignoriert,
+   damit Streupunkte über der Bahnsteigoberfläche keine Engstelle bilden. Lücken bis 3 cm werden geschlossen.
 2. Objekte = zusammenhängende belegte Bereiche; Objekte unter 20 Punkten gelten als Rest-Rauschen.
 3. Freien Raum vom Gleis aus fluten; seine Kontur ist die gleiszugewandte Kante aller Objekte.
-4. Kontur mit Douglas-Peucker vereinfachen (`--eng-vereinfachung`, 1 cm), Eckpunkte je Objekt zu
-   Knotenketten zusammenfassen und auf den nächsten Messpunkt einrasten.
-5. Ein Objekt, das vom Gleis aus vollständig verdeckt ist, wird trotzdem gemeldet; seine Knoten sind dann
+4. **Einseitige Generalisierung** (Douglas-Peucker): Zur Objektseite darf die Linie bis
+   `--eng-vereinfachung` (3 cm) abweichen, zur Gleisseite höchstens 0,7 Rasterzellen. Die generalisierte
+   Kante liegt also nie hinter der gemessenen, und die Engstelle wird nicht kleiner.
+5. Knoten auf den nächsten Messpunkt einrasten (mit seinem s), Ketten auf das Profil zuschneiden.
+   Am Profilrand wird ein Schnittpunkt-Knoten eingefügt.
+6. Ein Objekt, das vom Gleis aus vollständig verdeckt ist, wird trotzdem gemeldet. Seine Knoten sind dann
    der Objektumriss (Hinweis im Bericht).
 
-Ausgaben je Objekt: `<Gleis>_<Station>_E01.csv` (Kette, Knoten, QG, HG) mit Kopf (Seite, Einragtiefe,
-kleinster Seitenabstand zur Gleisachse, niedrigster Punkt, Bezugsprofil). Dazu Layer `ENGSTELLEN`/`PROFIL`
-in der DXF, Darstellung im PNG und Abschnitt `engstellen` im JSON-Bericht. Rauschpunkte aus `--denoise`
-werden nicht verwendet.
+Ausgaben je Objekt: `<Gleis>_<Station>_E01.csv` (Kette, Knoten, QG, HG, s, Station). Der Kopf enthält Seite,
+Einragtiefe, kleinsten Seitenabstand zur Gleisachse, niedrigsten Punkt und Bezugsprofil. Dazu kommen die Layer
+`ENGSTELLEN`/`PROFIL` in der DXF, die Darstellung im PNG und der Abschnitt `engstellen` im JSON-Bericht.
+Rauschpunkte aus `--denoise` werden nicht verwendet.
 
-**Offen:** Ausgabe als `.lue`-Datei (DB-Lichtraumdatenbank). Das Format ist nicht öffentlich dokumentiert;
-der Writer folgt, sobald eine Beispieldatei oder die Spezifikation vorliegt.
+### `.lue`-Ausgabe (`--lue-vorlage`)
+Mit einer Vorlage-`.lue` wird je Engstelle eine Datei `<Gleis>_<Station>_E01.lue` geschrieben, dazu
+`engstellen_gesamt.lue` mit allen Engstellen des Laufs (Objekt-Nr. fortlaufend). Das Format (feste Spalten,
+CRLF, cp1252) wurde aus einer Beispieldatei abgeleitet (`lue.py`, Spaltenpositionen in `FELDER`):
+
+| Satz | Inhalt | aus |
+|---|---|---|
+| 1003 Kopf | Objekt-Nr., Knotenzahl, km Beginn (Station − L/2 + 1 mm), Überhöhung [mm] (negativ: rechte Schiene höher), Seite, Mess-/Auswertedatum, Rechts-/Hochwert des Beginns | Meta + Ergebnis |
+| 2603 Aufnahme | Messdatum, km Ende (Station + L/2 + 1 mm) | Meta |
+| 3003 Code | Codezeichenfolge | **Vorlage** |
+| 4003 Knoten | Nr., \|QG\|, HG, km (Station + s), Seite L/R | Ergebnis |
+| 5003 Linien | Verbindung Knoten i → i+1 | erzeugt |
+
+Alle übrigen Felder (Bearbeiter, Firma, Codes, Objektart usw.) werden unverändert aus der ersten Zeile der
+jeweiligen Satzart der Vorlage übernommen. `--lue-objektart` überschreibt die Objektart. Bei überspannenden
+Objekten wird Seite `R` geschrieben (Hinweis im Protokoll).
 
 ## Kontrollen
 Schienenpunkte QG ≈ ∓Gauge/2, HG ≈ 0 (1 mm); |R−L| ≈ Gauge; t·(R−L) ≈ 0; Azimut aus t ≈ `AzimuthAngle_rad`;
@@ -85,7 +114,7 @@ JSON-Bericht, optional LAZ mit X=QG, Y=HG, Z=s. Dazu `zusammenfassung.json` für
 
 ## Tests / Demo
 ```
-pytest test_verebnen.py test_engstellen.py test_gui.py
+pytest test_verebnen.py test_engstellen.py test_gui.py test_lue.py
 python make_demo.py demo_daten && python verebnen.py demo_daten -o ausgabe --laz-out --denoise
 ```
 `make_demo.py` erzeugt synthetische Querschnitte aus der Beispiel-Meta, inklusive verstreuter Rauschpunkte über dem Gleis.

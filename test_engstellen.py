@@ -42,8 +42,10 @@ def test_anzahl_und_seiten(szene: dict) -> None:
 def test_kasten_knoten_an_ecken(szene: dict) -> None:
     kasten = szene["engstellen"][2]
     knoten = np.vstack(kasten.ketten)
-    for ecke in [(2.30, 1.00), (2.30, 2.00), (2.80, 1.00), (2.80, 2.00)]:
+    # Kette wird auf das Profil (QG <= 2.60) zugeschnitten: Ecken am Gleis + Austrittspunkte am Profilrand
+    for ecke in [(2.30, 1.00), (2.30, 2.00), (2.60, 1.00), (2.60, 2.00)]:
         assert np.min(np.hypot(*(knoten - ecke).T)) < 0.015, ecke
+    assert knoten[:, 0].max() <= 2.60 + 1e-6
     assert kasten.einragtiefe == pytest.approx(0.30, abs=0.01)
     assert kasten.massgebender_punkt[0] == pytest.approx(2.30, abs=0.005)
     assert kasten.einrastabstand_max <= 0.03
@@ -74,7 +76,17 @@ def test_leere_eingabe() -> None:
 def test_profil_aus_datei(tmp_path: Path) -> None:
     f = tmp_path / "profil.txt"
     f.write_text("# QG HG\n-2.6;0.05\n2.6;0.05\n2.6,5.0\n-2.6 5.0\n")
-    np.testing.assert_allclose(E.load_profile(str(f)), E.rect_profile())
+    np.testing.assert_allclose(E.load_profile(str(f)), E.rect_profile(h_min=0.05, h_min_gleis=0.05))
+
+
+def test_profil_gestuft() -> None:
+    pr = E.rect_profile()
+    assert len(pr) == 8
+    assert pr[:, 1].min() == 0.0 and pr[:, 0].min() == -2.6 and pr[:, 1].max() == 5.0
+    # im Gleisbereich |QG| < 1.00 liegt die Unterkante bei 0.05 (Schienen ausgeblendet)
+    from matplotlib.path import Path as MPath
+    path = MPath(pr)
+    assert not path.contains_point((0.75, 0.02)) and path.contains_point((1.5, 0.02))
 
 
 def test_end_to_end_engstellen(tmp_path: Path) -> None:
@@ -91,6 +103,44 @@ def test_end_to_end_engstellen(tmp_path: Path) -> None:
     csv = tmp_path / "out" / "Gls4_km_26749.600_E01.csv"
     assert csv.exists()
     d = np.loadtxt(csv, delimiter=",", comments="#")
-    assert d.shape[1] == 4 and len(d) == objs[0]["anzahl_knoten"]
+    assert d.shape[1] == 6 and len(d) == objs[0]["anzahl_knoten"]
     # Ausleger-Unterkante (QG 2.00…2.30, HG 4.50) muss als Knoten vorkommen
     assert np.any((np.abs(d[:, 3] - 4.50) < 0.01) & (np.abs(d[:, 2] - 2.00) < 0.015))
+
+
+def test_generalisierung_einseitig() -> None:
+    # Treppenkante mit 1-Zellen-Zacken; freie Seite oben (Zeile klein)
+    free = np.zeros((40, 60), dtype=bool)
+    free[:20, :] = True
+    q = np.arange(60)
+    pts = np.column_stack([20 + (q % 2) * 0.0, q]).astype(float)
+    pts[30, 0] = 17.0             # Spitze zur freien Seite muss erhalten bleiben
+    idx = E.simplify_one_sided(pts, free, tol=3.0, eps=0.7)
+    assert 30 in idx and idx[0] == 0 and idx[-1] == 59
+    pts2 = pts.copy()
+    pts2[30, 0] = 22.0            # Delle zur Objektseite (2 Zellen < tol) darf entfallen
+    assert list(E.simplify_one_sided(pts2, free, tol=3.0, eps=0.7)) == [0, 59]
+
+
+def test_zuschneiden_auf_profil() -> None:
+    poly = E.rect_profile(half_width=2.6, h_min=0.0, h_max=5.0, gleis_halbbreite=0.0)
+    kette = np.array([[2.0, 1.0], [3.0, 1.0], [3.0, 2.0], [2.0, 2.0]])
+    s = np.array([0.0, 1.0, 2.0, 3.0])
+    teile = E.clip_to_polygon(kette, s, poly)
+    assert len(teile) == 2
+    np.testing.assert_allclose(teile[0][0], [[2.0, 1.0], [2.6, 1.0]], atol=1e-9)
+    assert teile[0][1][-1] == pytest.approx(0.6)
+    np.testing.assert_allclose(teile[1][0], [[2.6, 2.0], [2.0, 2.0]], atol=1e-9)
+
+
+def test_schnittmodus_ignoriert_objekt_ausserhalb() -> None:
+    kasten = _rect(2.30, 2.80, 1.00, 2.00)
+    person = _rect(1.90, 2.20, 0.0, 1.80)
+    pts = np.vstack([kasten, person])
+    s = np.r_[np.zeros(len(kasten)), np.full(len(person), 3.5)]
+    V_opt = V.Options(out_dir=Path("."))
+    assert V_opt.eng_modus == "schnitt"
+    sel = np.abs(s) <= V_opt.eng_schnitt
+    r = E.detect(pts[sel, 0], pts[sel, 1], s=s[sel])
+    assert len(r["engstellen"]) == 1
+    assert r["engstellen"][0].kleinster_seitenabstand[0] == pytest.approx(2.30, abs=0.01)

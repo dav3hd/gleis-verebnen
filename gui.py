@@ -123,6 +123,7 @@ class Worker(QObject):
             self.progress.emit(k + 1, len(self.jobs))
         if results:
             V.write_summary(results, self.opt.out_dir)
+            V.write_lue_gesamt(results, self.opt.out_dir, self.opt.lue_vorlage)
         self.done.emit(results)
 
 
@@ -349,11 +350,15 @@ class MainWindow(QMainWindow):
         self.g_eng = g
         f = QFormLayout(g)
         self.pr_hw = _dspin(2.60, 0.5, 10.0, 0.05, 3)
-        self.pr_hmin = _dspin(0.05, -1.0, 5.0, 0.01, 3)
+        self.pr_hmin = _dspin(0.00, -1.0, 5.0, 0.01, 3)
         self.pr_hmax = _dspin(5.00, 0.5, 15.0, 0.1, 3)
+        self.pr_ghw = _dspin(1.00, 0.0, 3.0, 0.05, 3)
+        self.pr_hmin_g = _dspin(0.05, -1.0, 1.0, 0.01, 3)
         f.addRow("Profil |QG| ≤", self.pr_hw)
         f.addRow("Profil HG von", self.pr_hmin)
         f.addRow("Profil HG bis", self.pr_hmax)
+        f.addRow("Gleisbereich |QG| <", self.pr_ghw)
+        f.addRow("  dort HG von", self.pr_hmin_g)
         self.pr_file = QLineEdit()
         self.pr_file.setPlaceholderText("optional: Polygon-Datei (QG HG je Zeile)")
         b = QPushButton("…")
@@ -364,11 +369,37 @@ class MainWindow(QMainWindow):
         r.addWidget(b)
         f.addRow("Profil-Datei:", r)
         self.eng_cell = _dspin(0.01, 0.002, 0.2, 0.005, 3)
-        self.eng_simpl = _dspin(0.01, 0.001, 0.5, 0.005, 3)
+        self.eng_simpl = _dspin(0.03, 0.001, 0.5, 0.005, 3)
+        self.eng_simpl.setToolTip("Generalisierung: max. Abweichung zur Objektseite; zur Gleisseite nie mehr "
+                                  "als 0.7 Rasterzellen (Engstelle wird nicht kleiner)")
         self.eng_gap = _dspin(0.03, 0.0, 0.5, 0.01, 3)
+        self.eng_dichte = _dspin(0.05, 0.0, 1.0, 0.01, 2, "")
+        self.eng_dichte.setToolTip("Punkte mit weniger Nachbarn als dieser Anteil des Medians werden ignoriert")
+        self.eng_modus = QComboBox()
+        self.eng_modus.addItem("Schnitt um die Station", "schnitt")
+        self.eng_modus.addItem("Hülle der ganzen Sektion", "huelle")
+        self.eng_schnitt = _dspin(0.25, 0.01, 10.0, 0.05, 3)
+        self.eng_modus.currentIndexChanged.connect(
+            lambda: self.eng_schnitt.setEnabled(self.eng_modus.currentData() == "schnitt"))
+        f.addRow("Modus:", self.eng_modus)
+        f.addRow("Schnitt |s| ≤", self.eng_schnitt)
         f.addRow("Rasterweite:", self.eng_cell)
         f.addRow("Vereinfachung:", self.eng_simpl)
         f.addRow("Lücken schließen bis:", self.eng_gap)
+        f.addRow("Mindestdichte (rel.):", self.eng_dichte)
+        self.lue_file = QLineEdit()
+        self.lue_file.setPlaceholderText("Vorlage-.lue (ohne: keine .lue-Ausgabe)")
+        b = QPushButton("…")
+        b.setMaximumWidth(30)
+        b.clicked.connect(self._choose_lue)
+        r = QHBoxLayout()
+        r.addWidget(self.lue_file)
+        r.addWidget(b)
+        f.addRow("LUE-Vorlage:", r)
+        self.lue_art = QLineEdit()
+        self.lue_art.setPlaceholderText("leer = aus Vorlage")
+        self.lue_art.setMaxLength(20)
+        f.addRow("LUE-Objektart:", self.lue_art)
         lay.addWidget(g)
 
         g = QGroupBox("Ausgaben")
@@ -394,11 +425,15 @@ class MainWindow(QMainWindow):
         "alpha": ("alpha_src", "combo", "meta"), "dir": ("dir_src", "combo", "vector"),
         "denoise": ("g_denoise", "check", True), "dn_cell": ("dn_cell", "value", 0.03),
         "dn_min": ("dn_min", "value", 3), "dn_drop": ("dn_drop", "check", False),
-        "eng": ("g_eng", "check", True), "pr_hw": ("pr_hw", "value", 2.60), "pr_hmin": ("pr_hmin", "value", 0.05),
+        "eng": ("g_eng", "check", True), "pr_hw": ("pr_hw", "value", 2.60), "pr_hmin": ("pr_hmin", "value", 0.00),
         "pr_hmax": ("pr_hmax", "value", 5.00), "pr_file": ("pr_file", "text", ""),
-        "eng_cell": ("eng_cell", "value", 0.01), "eng_simpl": ("eng_simpl", "value", 0.01),
+        "eng_cell": ("eng_cell", "value", 0.01), "eng_simpl": ("eng_simpl", "value", 0.03),
         "eng_gap": ("eng_gap", "value", 0.03), "o_png": ("o_png", "check", True),
         "o_dxf": ("o_dxf", "check", False), "o_laz": ("o_laz", "check", False),
+        "pr_ghw": ("pr_ghw", "value", 1.00), "pr_hmin_g": ("pr_hmin_g", "value", 0.05),
+        "eng_modus": ("eng_modus", "combo", "schnitt"), "eng_schnitt": ("eng_schnitt", "value", 0.25),
+        "eng_dichte": ("eng_dichte", "value", 0.05), "lue_file": ("lue_file", "text", ""),
+        "lue_art": ("lue_art", "text", ""),
     }
 
     def _load_settings(self) -> None:
@@ -415,10 +450,13 @@ class MainWindow(QMainWindow):
             else:
                 w.setText(str(v))
         if self.pr_hmax.value() <= self.pr_hmin.value():  # unplausible gespeicherte Werte zurücksetzen
-            self.pr_hmin.setValue(0.05)
+            self.pr_hmin.setValue(0.00)
             self.pr_hmax.setValue(5.00)
         if self.pr_file.text() and not Path(self.pr_file.text()).is_file():
             self.pr_file.clear()
+        if self.lue_file.text() and not Path(self.lue_file.text()).is_file():
+            self.lue_file.clear()
+        self.eng_schnitt.setEnabled(self.eng_modus.currentData() == "schnitt")
         self.hw.setEnabled(not self.hw_auto.isChecked())
         last = self.settings.value("input", "")
         if last and Path(last).is_dir():
@@ -462,6 +500,11 @@ class MainWindow(QMainWindow):
         f, _ = QFileDialog.getOpenFileName(self, "Profil-Datei wählen", "", "Text (*.txt *.csv *.dat);;Alle (*)")
         if f:
             self.pr_file.setText(f)
+
+    def _choose_lue(self) -> None:
+        f, _ = QFileDialog.getOpenFileName(self, "LUE-Vorlage wählen", "", "LUE (*.lue);;Alle (*)")
+        if f:
+            self.lue_file.setText(f)
 
     def out_dir_str(self) -> str:
         if self.out_edit.text().strip():
@@ -518,9 +561,19 @@ class MainWindow(QMainWindow):
                 raise ValueError("Profil: HG bis muss größer als HG von sein")
             pf = self.pr_file.text().strip()
             prof = E.load_profile(pf) if pf else E.rect_profile(self.pr_hw.value(), self.pr_hmin.value(),
-                                                                 self.pr_hmax.value())
+                                                                 self.pr_hmax.value(), self.pr_ghw.value(),
+                                                                 self.pr_hmin_g.value())
             opt.eng_params = E.EngstellenParams(profile=prof, cell=self.eng_cell.value(),
-                                                simplify=self.eng_simpl.value(), close_r=self.eng_gap.value())
+                                                simplify=self.eng_simpl.value(), close_r=self.eng_gap.value(),
+                                                min_dichte_rel=self.eng_dichte.value())
+            opt.eng_modus = self.eng_modus.currentData()
+            opt.eng_schnitt = self.eng_schnitt.value()
+            lf = self.lue_file.text().strip()
+            if lf:
+                if not Path(lf).is_file():
+                    raise ValueError(f"LUE-Vorlage nicht gefunden: {lf}")
+                opt.lue_vorlage = Path(lf)
+                opt.lue_objektart = self.lue_art.text().strip() or None
         return opt
 
     # ---------------------------------------------------------------- Auswertung

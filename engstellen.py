@@ -20,10 +20,19 @@ from typing import Any
 import numpy as np
 
 
-def rect_profile(half_width: float = 2.60, h_min: float = 0.05, h_max: float = 5.00) -> np.ndarray:
-    """Rechteckiges Bezugsprofil als geschlossenes Polygon (QG, HG), gegen den Uhrzeigersinn."""
-    return np.array([[-half_width, h_min], [half_width, h_min], [half_width, h_max],
-                     [-half_width, h_max]], dtype=np.float64)
+def rect_profile(half_width: float = 2.60, h_min: float = 0.00, h_max: float = 5.00,
+                 gleis_halbbreite: float = 1.00, h_min_gleis: float | None = 0.05) -> np.ndarray:
+    """Bezugsprofil als geschlossenes Polygon (QG, HG), gegen den Uhrzeigersinn.
+
+    Rechteck |QG| <= half_width, h_min < HG <= h_max. Im Gleisbereich |QG| < gleis_halbbreite liegt die
+    Unterkante bei h_min_gleis (Schienen und Kleineisen ausblenden), außerhalb bei h_min (z. B. SOK, damit
+    Bahnsteigkanten ab SOK erfasst werden). h_min_gleis=None oder <= h_min ergibt ein reines Rechteck."""
+    if h_min_gleis is None or h_min_gleis <= h_min or gleis_halbbreite <= 0 or gleis_halbbreite >= half_width:
+        return np.array([[-half_width, h_min], [half_width, h_min], [half_width, h_max],
+                         [-half_width, h_max]], dtype=np.float64)
+    g = gleis_halbbreite
+    return np.array([[-half_width, h_min], [-g, h_min], [-g, h_min_gleis], [g, h_min_gleis], [g, h_min],
+                     [half_width, h_min], [half_width, h_max], [-half_width, h_max]], dtype=np.float64)
 
 
 def load_profile(path: str) -> np.ndarray:
@@ -50,8 +59,12 @@ class EngstellenParams:
     min_pts: int = 2           # Mindestpunkte je belegter Zelle
     close_r: float = 0.03      # Lücken schließen bis zu diesem Radius [m]
     min_obj_pts: int = 20      # kleinere Objekte gelten als Rest-Rauschen
-    simplify: float = 0.01     # Douglas-Peucker-Toleranz [m]
+    simplify: float = 0.03     # Generalisierung: max. Abweichung zur Objektseite [m]
+    simplify_gleisseite: float | None = None  # max. Abweichung zur Gleisseite [m]; None = 0,7 · cell
     snap_max: float = 0.03     # max. Einrastabstand Knoten -> Messpunkt [m]
+    min_einragtiefe: float = 0.01   # Objekte, die weniger tief einragen, sind keine Engstelle [m]
+    min_dichte_rel: float = 0.05    # Punkte mit weniger Nachbarn als dieser Anteil des Medians ignorieren
+    zuschneiden: bool = True   # Knotenketten auf das Bezugsprofil zuschneiden
 
 
 @dataclass
@@ -68,6 +81,7 @@ class Engstelle:
     ketten: list[np.ndarray]           # Knotenketten (QG, HG) der gleiszugewandten Kante
     einrastabstand_max: float
     hinweis: str = ""
+    ketten_s: list[np.ndarray] = field(default_factory=list)  # s je Knoten (Abstand zur Profilebene) [m]
 
     def to_dict(self) -> dict[str, Any]:
         return {"nr": self.nr, "seite": self.seite, "punkte": self.punkte,
@@ -78,7 +92,9 @@ class Engstelle:
                                             "abstand_gleisachse_m": abs(self.kleinster_seitenabstand[0])},
                 "niedrigster_punkt": {"QG": self.niedrigster_punkt[0], "HG": self.niedrigster_punkt[1]},
                 "bbox": dict(zip(("QG_min", "HG_min", "QG_max", "HG_max"), self.bbox)),
-                "knoten": [[{"QG": float(a), "HG": float(b)} for a, b in k] for k in self.ketten],
+                "knoten": [[{"QG": float(a), "HG": float(b), "s": float(c)}
+                            for (a, b), c in zip(k, ks if len(ks) == len(k) else np.zeros(len(k)))]
+                           for k, ks in zip(self.ketten, self.ketten_s or [np.zeros(len(k)) for k in self.ketten])],
                 "anzahl_knoten": int(sum(len(k) for k in self.ketten)),
                 "einrastabstand_max_m": self.einrastabstand_max, "hinweis": self.hinweis}
 
@@ -95,8 +111,101 @@ def _inside_depth(pts: np.ndarray, poly: np.ndarray) -> tuple[np.ndarray, np.nda
     return inside, dist
 
 
-def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None) -> dict[str, Any]:
-    """Erkennt Engstellen. Rückgabe: {'engstellen': [Engstelle], 'fenster': ..., 'objekte_gesamt': n, ...}"""
+def simplify_one_sided(pts: np.ndarray, free: np.ndarray, tol: float, eps: float) -> np.ndarray:
+    """Douglas-Peucker mit unterschiedlicher Toleranz je Seite (Koordinaten in Rasterzellen, Zeile/Spalte).
+
+    Die vereinfachte Linie darf höchstens `eps` zur freien Seite (Gleisseite) und höchstens `tol` zur
+    Objektseite von der Originalkante abweichen. Damit liegt sie praktisch nie hinter der echten Kante,
+    d. h. eine Engstelle wird durch die Generalisierung nicht kleiner. Rückgabe: Indizes der Knoten."""
+    n = len(pts)
+    if n <= 2:
+        return np.arange(n)
+    # freie Seite bestimmen: links (+1) oder rechts (-1) der Laufrichtung
+    seg = np.diff(pts, axis=0)
+    ln = np.hypot(seg[:, 0], seg[:, 1])
+    ok = ln > 1e-9
+    mid = (pts[:-1] + pts[1:])[ok] / 2
+    nrm = np.column_stack([-seg[ok, 1], seg[ok, 0]]) / ln[ok, None]          # Linksnormale
+    probe = np.round(mid + 0.8 * nrm).astype(int)
+    probe[:, 0] = np.clip(probe[:, 0], 0, free.shape[0] - 1)
+    probe[:, 1] = np.clip(probe[:, 1], 0, free.shape[1] - 1)
+    sigma = 1.0 if free[probe[:, 0], probe[:, 1]].mean() >= 0.5 else -1.0
+    keep = np.zeros(n, dtype=bool)
+    keep[[0, -1]] = True
+    stack = [(0, n - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        A, B = pts[a], pts[b]
+        ab = B - A
+        L = float(np.hypot(*ab))
+        P = pts[a + 1:b]
+        if L < 1e-9:
+            d = np.hypot(*(P - A).T)
+            viol = d - tol
+        else:
+            d = (ab[0] * (P[:, 1] - A[1]) - ab[1] * (P[:, 0] - A[0])) / L   # >0: links
+            sd = sigma * d                                                 # >0: zur freien Seite
+            viol = np.maximum(sd - eps, -sd - tol)
+        i = int(np.argmax(viol))
+        if viol[i] > 0:
+            m = a + 1 + i
+            keep[m] = True
+            stack += [(a, m), (m, b)]
+    return np.flatnonzero(keep)
+
+
+def clip_to_polygon(chain: np.ndarray, svals: np.ndarray, poly: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Schneidet eine Knotenkette auf das Polygon zu; an Austrittsstellen wird der Schnittpunkt mit dem
+    Profilrand als Knoten eingefügt (s linear interpoliert). Ergebnis: Liste von Teilketten (QG/HG, s)."""
+    from matplotlib.path import Path as MPath
+    path = MPath(poly)
+    inside = path.contains_points(chain, radius=1e-9) | path.contains_points(chain, radius=-1e-9)
+    edges = list(zip(poly, np.roll(poly, -1, axis=0)))
+
+    def cross(p0: np.ndarray, p1: np.ndarray) -> float | None:
+        best = None
+        for e0, e1 in edges:
+            r, s_ = p1 - p0, e1 - e0
+            den = r[0] * s_[1] - r[1] * s_[0]
+            if abs(den) < 1e-12:
+                continue
+            t = ((e0[0] - p0[0]) * s_[1] - (e0[1] - p0[1]) * s_[0]) / den
+            u = ((e0[0] - p0[0]) * r[1] - (e0[1] - p0[1]) * r[0]) / den
+            if 0 <= t <= 1 and 0 <= u <= 1 and (best is None or t < best):
+                best = t
+        return best
+
+    parts: list[tuple[list, list]] = []
+    cur_p: list = []
+    cur_s: list = []
+    for i in range(len(chain)):
+        if i > 0 and inside[i] != inside[i - 1]:
+            p0, p1 = chain[i - 1], chain[i]
+            t = cross(p0, p1) if inside[i - 1] else cross(p1, p0)
+            if t is not None:
+                if inside[i - 1]:      # Austritt
+                    cur_p.append(p0 + t * (p1 - p0))
+                    cur_s.append(svals[i - 1] + t * (svals[i] - svals[i - 1]))
+                else:                  # Eintritt (t von p1 aus gemessen)
+                    cur_p.append(p1 + t * (p0 - p1))
+                    cur_s.append(svals[i] + t * (svals[i - 1] - svals[i]))
+            if inside[i - 1] and cur_p:
+                parts.append((cur_p, cur_s))
+                cur_p, cur_s = [], []
+        if inside[i]:
+            cur_p.append(chain[i])
+            cur_s.append(svals[i])
+    if cur_p:
+        parts.append((cur_p, cur_s))
+    return [(np.array(pp), np.array(ss)) for pp, ss in parts if len(pp) >= 2]
+
+
+def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
+           s: np.ndarray | None = None) -> dict[str, Any]:
+    """Erkennt Engstellen. s (optional): Abstand der Punkte zur Profilebene, wird je Knoten übernommen.
+    Rückgabe: {'engstellen': [Engstelle], 'fenster': ..., 'objekte_gesamt': n, ...}"""
     from scipy import ndimage
     from scipy.spatial import cKDTree
     from skimage import measure
@@ -110,7 +219,14 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None) ->
     qg = np.asarray(qg, dtype=np.float64)
     hg = np.asarray(hg, dtype=np.float64)
     w = (qg >= q0) & (qg < q1) & (hg > h0) & (hg < h1)
+    sv = np.asarray(s, dtype=np.float64)[w] if s is not None else np.zeros(int(w.sum()))
     q, h = qg[w], hg[w]
+    if p.min_dichte_rel > 0 and q.size:
+        # vereinzelte Streupunkte (Bewuchs, Mischpixel) relativ zur lokalen Dichte ausblenden
+        from verebnen import grid_neighbor_counts
+        nb = grid_neighbor_counts(q, h, 0.02)
+        dense = nb >= p.min_dichte_rel * float(np.median(nb))
+        q, h, sv = q[dense], h[dense], sv[dense]
     result: dict[str, Any] = {"fenster": {"QG": [q0, q1], "HG": [h0, h1]}, "profil": poly.tolist(),
                               "punkte_fenster": int(w.sum()), "engstellen": [], "objekte_gesamt": 0}
     if q.size == 0:
@@ -150,29 +266,32 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None) ->
 
     chains: dict[int, list[np.ndarray]] = {}
     Fp = np.pad(F, 1)
+    eps = (p.simplify_gleisseite if p.simplify_gleisseite is not None else 0.7 * c) / c
+    tol = max(p.simplify / c, eps)
     for cont in measure.find_contours(Fp.astype(float), 0.5):
         if len(cont) < 4:
             continue
-        poly_c = measure.approximate_polygon(cont, tolerance=p.simplify / c)
-        rows = np.clip(np.round(poly_c[:, 0] - 1).astype(int), 0, ny - 1)
-        cols = np.clip(np.round(poly_c[:, 1] - 1).astype(int), 0, nx - 1)
+        rows = np.clip(np.round(cont[:, 0] - 1).astype(int), 0, ny - 1)
+        cols = np.clip(np.round(cont[:, 1] - 1).astype(int), 0, nx - 1)
         labs = np.where(dist_cells[rows, cols] <= 1.5, near_lab[rows, cols], 0)
-        pq = (poly_c[:, 1] - 1 + 0.5) * c + q0
-        ph = (poly_c[:, 0] - 1 + 0.5) * c + h0
-        # geschlossene Kontur: so drehen, dass sie an einem Wechsel beginnt
-        if len(labs) > 1 and labs[0] == labs[-1]:
-            labs, pq, ph = labs[:-1], pq[:-1], ph[:-1]
+        closed = len(cont) > 2 and np.allclose(cont[0], cont[-1])
+        if closed:
+            cont, labs = cont[:-1], labs[:-1]
             change = np.flatnonzero(labs != np.roll(labs, 1))
             if change.size:
-                k = change[0]
-                labs, pq, ph = np.roll(labs, -k), np.roll(pq, -k), np.roll(ph, -k)
+                k0 = change[0]
+                cont, labs = np.roll(cont, -k0, axis=0), np.roll(labs, -k0)
             elif labs[0]:  # ganze Kontur gehört einem Objekt (freistehend) -> schließen
-                labs, pq, ph = np.append(labs, labs[0]), np.append(pq, pq[0]), np.append(ph, ph[0])
+                cont, labs = np.vstack([cont, cont[:1]]), np.append(labs, labs[0])
         start = 0
         for i in range(1, len(labs) + 1):
             if i == len(labs) or labs[i] != labs[start]:
-                if labs[start] and i - start >= 1:
-                    chains.setdefault(int(labs[start]), []).append(np.column_stack([pq[start:i], ph[start:i]]))
+                if labs[start] and i - start >= 2:
+                    run = cont[start:i]
+                    idx = simplify_one_sided(run, Fp, tol, eps)
+                    g = run[idx]
+                    chains.setdefault(int(labs[start]), []).append(
+                        np.column_stack([(g[:, 1] - 1 + 0.5) * c + q0, (g[:, 0] - 1 + 0.5) * c + h0]))
                 start = i
 
     pts_xy = np.column_stack([q, h])
@@ -185,15 +304,22 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None) ->
         ins = sel & inside
         if not ins.any():
             continue  # Objekt ragt nicht in das Profil -> keine Engstelle
-        oq, oh = q[sel], h[sel]
+        if float(depth[ins].max()) < p.min_einragtiefe:
+            continue  # ragt nur unwesentlich ein (Rand-Rauschen)
+        oq, oh, os_ = q[sel], h[sel], sv[sel]
         sub = cKDTree(pts_xy[sel])
-        snapped, dmax, hinweis = [], 0.0, ""
+        snapped, snapped_s, dmax, hinweis = [], [], 0.0, ""
         for ch in chains.get(k, []):
             d, j = sub.query(ch)
             keep = d <= p.snap_max
             dmax = max(dmax, float(d[keep].max())) if keep.any() else dmax
             snapped.append(np.column_stack([oq[j[keep]], oh[j[keep]]]))
-        snapped = [s for s in snapped if len(s)]
+            snapped_s.append(os_[j[keep]])
+        pairs = [(a, b) for a, b in zip(snapped, snapped_s) if len(a)]
+        if p.zuschneiden:
+            pairs = [part for a, b in pairs for part in clip_to_polygon(a, b, poly)]
+        snapped = [a for a, _ in pairs]
+        snapped_s = [b for _, b in pairs]
         if not snapped:
             hinweis = "keine gleiszugewandte Kante sichtbar (verdeckt); Knoten = Objektumriss"
             m = np.pad(lab == k, 1)
@@ -203,6 +329,7 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None) ->
             pc_h = (pc[:, 0] - 1 + 0.5) * c + h0
             d, j = sub.query(np.column_stack([pc_q, pc_h]))
             snapped = [np.column_stack([oq[j], oh[j]])]
+            snapped_s = [os_[j]]
             dmax = float(d.max())
         iq, ih, idep = q[ins], h[ins], depth[ins]
         cand = np.flatnonzero(idep >= idep.max() - 0.001)
@@ -215,7 +342,8 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None) ->
             kleinster_seitenabstand=(float(iq[np.argmin(np.abs(iq))]), float(ih[np.argmin(np.abs(iq))])),
             niedrigster_punkt=(float(iq[np.argmin(ih)]), float(ih[np.argmin(ih)])),
             bbox=(float(oq.min()), float(oh.min()), float(oq.max()), float(oh.max())),
-            ketten=[np.round(s, 4) for s in snapped], einrastabstand_max=dmax, hinweis=hinweis))
+            ketten=[np.round(a, 4) for a in snapped], einrastabstand_max=dmax, hinweis=hinweis,
+            ketten_s=[np.round(b, 4) for b in snapped_s]))
     # Nummerierung: links nach rechts, dann von unten nach oben
     out.sort(key=lambda e: (e.bbox[0], e.bbox[1]))
     for i, e in enumerate(out, 1):
