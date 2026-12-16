@@ -1,0 +1,166 @@
+"""Tests für den Knoten-/Kantensatz (knoten.py) und den Knoten-Editor."""
+from __future__ import annotations
+
+import os
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import knoten as K
+import lue as L
+from test_lue import _vorlage
+
+
+def _kette(n: int = 4) -> K.KnotenSatz:
+    return K.KnotenSatz([[1.5 + 0.1 * i, 0.3, 0.0] for i in range(n)], [(i, i + 1) for i in range(n - 1)])
+
+
+def test_einfuegen_teilt_kante() -> None:
+    ks = _kette()
+    neu = ks.einfuegen_nach(1)
+    assert neu == 2 and len(ks.knoten) == 5
+    assert ks.knoten[2][:2] == pytest.approx([1.65, 0.3])
+    assert ks.kanten == [(0, 1), (1, 2), (2, 3), (3, 4)]
+
+
+def test_einfuegen_am_ende_und_frei() -> None:
+    ks = _kette(2)
+    neu = ks.einfuegen_nach(1)                       # keine Kante 1-2 -> 5 cm daneben, angeschlossen
+    assert ks.knoten[neu][0] == pytest.approx(1.65) and (1, 2) in ks.kanten
+    neu2 = ks.einfuegen_nach(0, (2.0, 1.0, 0.1), verbinden=False)
+    assert neu2 == 1 and ks.knoten[1] == [2.0, 1.0, 0.1]
+    assert ks.kanten == [(0, 2), (2, 3)]             # alte Kanten korrekt verschoben, 1 ist frei
+    assert "Knoten ohne Kante: 2" in " ".join(ks.pruefen())
+
+
+def test_loeschen_mit_und_ohne_nachbarn() -> None:
+    ks = _kette()
+    ks.loeschen([1])
+    assert ks.kanten == [(0, 1), (1, 2)] and len(ks.knoten) == 3
+    ks2 = _kette()
+    ks2.loeschen([1], nachbarn_verbinden=False)
+    assert ks2.kanten == [(1, 2)]
+    assert ks2.komponenten() == [1, 2, 2]
+    ks3 = _kette(5)
+    ks3.loeschen([1, 3])                             # mehrere auf einmal
+    assert ks3.kanten == [(0, 1), (1, 2)] and len(ks3.knoten) == 3
+
+
+def test_verbinden_und_kanten() -> None:
+    ks = _kette()
+    assert ks.verbinden(3, 0) and (0, 3) in ks.kanten
+    assert not ks.verbinden(0, 3) and not ks.verbinden(2, 2) and not ks.verbinden(0, 9)
+    ks.kanten_loeschen([0])
+    assert (0, 1) not in ks.kanten
+    k = ks.kanten.index((2, 3))
+    ks.kante_setzen(k, 3, 1)
+    assert (1, 3) in ks.kanten
+    with pytest.raises(ValueError):
+        ks.kante_setzen(0, 1, 1)
+    with pytest.raises(ValueError):
+        ks.setze(0, 0, float("nan"))
+
+
+def test_lue_mit_beliebigen_kanten(tmp_path: Path) -> None:
+    v = L.LueVorlage.from_file(_vorlage(tmp_path / "v.lue"))
+    kn = [(1.5, 0.0, 100.0), (1.5, 0.3, 100.0), (2.6, 0.4, 100.0), (2.0, 0.35, 100.0)]
+    o = L.LueObjekt(95.001, 105.001, kn, "R", 0, 1.0, 2.0, kanten=[(1, 2), (2, 4), (4, 3), (1, 3)])
+    f = tmp_path / "k.lue"
+    L.write_lue(f, [o], v, heute=date(2026, 1, 1))
+    assert L.read_lue_kanten(f)[0] == [(1, 2), (2, 4), (4, 3), (1, 3)]
+    with pytest.raises(ValueError):
+        L.lue_lines([L.LueObjekt(0, 1, kn, "R", 0, 0, 0, kanten=[(1, 5)])], v)
+
+
+def test_objekt_aus_engstelle_verbindet_ketten_nicht() -> None:
+    from types import SimpleNamespace as NS
+    meta = NS(chainage=100.0, f=lambda k: 0.0, vec=lambda k: np.zeros(3), get=lambda k: None)
+    frame = NS(t=np.array([1.0, 0.0, 0.0]), c=np.zeros(3))
+    e = NS(ketten=[np.array([[2.6, 1.0], [2.3, 1.0]]), np.array([[2.3, 2.0], [2.6, 2.0]])],
+           ketten_s=[np.zeros(2), np.zeros(2)], seite="rechts", nr=3)
+    o = L.objekt_aus_engstelle(meta, frame, e, 5.0)
+    assert o.nr == 3 and len(o.kanten) == 2          # keine Kante zwischen den Ketten
+    assert o.knoten[0][0] == pytest.approx(2.6) and o.kanten == [(1, 2), (3, 4)]
+
+
+# ---------------------------------------------------------------------- GUI
+@pytest.fixture(scope="module")
+def app():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6.QtCore")
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def test_editor_end_to_end(app, tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    import knoten_editor
+    meldungen: list = []
+    monkeypatch.setattr(knoten_editor.QMessageBox, "warning", lambda *a, **k: meldungen.append(a))
+    monkeypatch.setattr(knoten_editor.QMessageBox, "information", lambda *a, **k: meldungen.append(a))
+
+    from PySide6 import QtCore
+
+    import gui
+    from make_demo import make
+    from test_gui import _wait
+    src = tmp_path / "in"
+    make(src, "Sek_A", mast=True)
+    st = QtCore.QSettings(str(tmp_path / "gui.ini"), QtCore.QSettings.IniFormat)
+    w = gui.MainWindow(st)
+    w.load_folder(src)
+    w.g_eng.setChecked(True)
+    w.o_png.setChecked(False)
+    w.lue_file.setText(str(_vorlage(tmp_path / "v.lue")))
+    w.start()
+    _wait(app, w)
+    w.table.selectRow(0)
+    w._show_selected()
+    ed = w.knoten_bearbeiten(0)
+    assert ed is not None and ed.res.eng_punkte is not None and len(ed.res.eng_punkte) > 100
+    n0 = len(ed.ks.knoten)
+    assert ed.t_kn.rowCount() == n0 and ed.t_ka.rowCount() == len(ed.ks.kanten)
+
+    ed.t_kn.item(0, 1).setText("2,123")            # Komma erlaubt
+    assert ed.ks.knoten[0][0] == pytest.approx(2.123)
+    hg0 = ed.ks.knoten[0][1]
+    ed.t_kn.item(0, 2).setText("abc")              # ungültig -> Meldung, Wert bleibt
+    assert len(meldungen) == 1 and ed.ks.knoten[0][1] == hg0
+    assert ed.t_kn.item(0, 2).text() == f"{hg0:.3f}"
+    ed.waehle_knoten([0])
+    ed.knoten_einfuegen()
+    assert len(ed.ks.knoten) == n0 + 1
+    ed.waehle_knoten([0, n0])
+    ed.verbinden()
+    assert (0, n0) in ed.ks.kanten
+    ed.waehle_knoten([n0])
+    ed.einrasten()
+    assert min(np.hypot(*(ed.res.eng_punkte - ed.ks.knoten[n0][:2]).T)) < 1e-9
+    ed.rueckgaengig()
+    assert ed.speichern()
+    assert not ed.geaendert
+
+    out = src / "auswertung"
+    kn = L.read_lue_knoten(out / "Gls4_km_26749.600_E01.lue")[0]
+    ka = L.read_lue_kanten(out / "Gls4_km_26749.600_E01.lue")[0]
+    assert len(kn) == n0 + 1 and kn[0][0] == pytest.approx(2.123)
+    assert (1, n0 + 1) in ka
+    assert len(L.read_lue_knoten(out / "engstellen_gesamt.lue")[0]) == n0 + 1
+    csv = np.loadtxt(out / "Gls4_km_26749.600_E01.csv", delimiter=",", comments="#")
+    assert len(csv) == n0 + 1 and csv[0, 2] == pytest.approx(2.123)
+    kanten = np.loadtxt(out / "Gls4_km_26749.600_E01_kanten.csv", delimiter=",", comments="#", ndmin=2)
+    assert len(kanten) == len(ka)
+    rep = json.loads((out / "Gls4_km_26749.600.json").read_text())
+    o = rep["engstellen"]["objekte"][0]
+    assert o["anzahl_knoten"] == n0 + 1 and "bearbeitet" in o and len(o["kanten_bearbeitet"]) == len(ka)
+    assert "manuell bearbeitet" in w.eng_table.item(0, 7).text()
+
+    # erneut öffnen -> bearbeiteter Stand
+    ed.close()
+    ed2 = w.knoten_bearbeiten(0)
+    assert len(ed2.ks.knoten) == n0 + 1
+    ed2.close()
+    w.close()

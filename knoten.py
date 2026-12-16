@@ -1,0 +1,236 @@
+"""Bearbeitbarer Knoten-/Kantensatz einer Engstelle (ohne Qt, damit testbar).
+
+Knoten: (QG, HG, s) im gedrehten Gleissystem, QG mit Vorzeichen (rechts positiv), s = Abstand zur
+Profilebene (km = Station + s). Kanten: Paare von Knotenindizes (0-basiert intern, 1-basiert nach außen).
+"""
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+@dataclass
+class KnotenSatz:
+    knoten: list[list[float]] = field(default_factory=list)      # [[QG, HG, s], ...]
+    kanten: list[tuple[int, int]] = field(default_factory=list)  # [(i, j), ...] 0-basiert, i < j
+
+    # ------------------------------------------------------------------ Aufbau
+    @classmethod
+    def aus_lue_objekt(cls, obj: Any, station: float) -> "KnotenSatz":
+        kn = [[float(q), float(h), float(km) - station] for q, h, km in obj.knoten]
+        return cls(kn, [_norm(a - 1, b - 1) for a, b in obj.kanten_oder_kette()])
+
+    @classmethod
+    def aus_report_objekt(cls, o: dict[str, Any]) -> "KnotenSatz":
+        """Aus dem JSON-/Report-Eintrag einer Engstelle (Ketten -> Kanten innerhalb jeder Kette)."""
+        if "knoten_bearbeitet" in o:
+            kn = [[k["QG"], k["HG"], k.get("s", 0.0)] for k in o["knoten_bearbeitet"]]
+            return cls(kn, [_norm(a - 1, b - 1) for a, b in o["kanten_bearbeitet"]])
+        kn: list[list[float]] = []
+        ka: list[tuple[int, int]] = []
+        for kette in o["knoten"]:
+            start = len(kn)
+            kn += [[k["QG"], k["HG"], k.get("s", 0.0)] for k in kette]
+            ka += [(i, i + 1) for i in range(start, len(kn) - 1)]
+        return cls(kn, ka)
+
+    def kopie(self) -> "KnotenSatz":
+        return copy.deepcopy(self)
+
+    # ------------------------------------------------------------------ Bearbeiten
+    def setze(self, i: int, spalte: int, wert: float) -> None:
+        if not np.isfinite(wert):
+            raise ValueError("Wert ist keine Zahl")
+        self.knoten[i][spalte] = float(wert)
+
+    def einfuegen_nach(self, i: int | None, punkt: tuple[float, float, float] | None = None,
+                       verbinden: bool = True) -> int:
+        """Fügt einen Knoten hinter Index i ein und gibt seinen Index zurück.
+
+        Ohne `punkt`: Liegt eine Kante i–(i+1) vor, kommt der Knoten in deren Mitte und die Kante wird
+        geteilt, sonst 5 cm neben Knoten i. Mit `verbinden` wird der neue Knoten an i angeschlossen."""
+        n = len(self.knoten)
+        if i is None or n == 0:
+            i = n - 1
+        neu = i + 1
+        teilen = punkt is None and i >= 0 and (i, i + 1) in self.kanten
+        if punkt is None:
+            if teilen:
+                a, b = np.array(self.knoten[i]), np.array(self.knoten[i + 1])
+                punkt = tuple((a + b) / 2)
+            elif i >= 0:
+                q, h, s = self.knoten[i]
+                punkt = (q + (0.05 if q >= 0 else -0.05), h, s)
+            else:
+                punkt = (0.0, 0.0, 0.0)
+        # Indizes >= neu verschieben
+        self.kanten = [(a + (a >= neu), b + (b >= neu)) for a, b in self.kanten]
+        self.knoten.insert(neu, [float(punkt[0]), float(punkt[1]), float(punkt[2])])
+        if i >= 0:
+            if teilen:
+                self.kanten.remove((i, neu + 1))
+                self.kanten += [(i, neu), (neu, neu + 1)]
+            elif verbinden:
+                self.kanten.append((i, neu))
+        self._aufraeumen()
+        return neu
+
+    def loeschen(self, indizes: list[int], nachbarn_verbinden: bool = True) -> None:
+        """Löscht Knoten. Hat ein gelöschter Knoten genau zwei Nachbarn, werden diese verbunden."""
+        for i in sorted(set(indizes), reverse=True):
+            if not 0 <= i < len(self.knoten):
+                continue
+            nb = [b if a == i else a for a, b in self.kanten if i in (a, b)]
+            self.kanten = [(a, b) for a, b in self.kanten if i not in (a, b)]
+            if nachbarn_verbinden and len(nb) == 2:
+                self.kanten.append(_norm(*nb))
+            del self.knoten[i]
+            self.kanten = [(a - (a > i), b - (b > i)) for a, b in self.kanten]
+        self._aufraeumen()
+
+    def verbinden(self, i: int, j: int) -> bool:
+        """Neue Kante i–j; False, wenn sie schon existiert oder ungültig ist."""
+        n = len(self.knoten)
+        if i == j or not (0 <= i < n and 0 <= j < n) or _norm(i, j) in self.kanten:
+            return False
+        self.kanten.append(_norm(i, j))
+        self._aufraeumen()
+        return True
+
+    def kanten_loeschen(self, nummern: list[int]) -> None:
+        for k in sorted(set(nummern), reverse=True):
+            if 0 <= k < len(self.kanten):
+                del self.kanten[k]
+
+    def kante_setzen(self, k: int, von: int, bis: int) -> None:
+        n = len(self.knoten)
+        if von == bis or not (0 <= von < n and 0 <= bis < n):
+            raise ValueError(f"Kante muss zwei verschiedene Knoten 1…{n} verbinden")
+        e = _norm(von, bis)
+        if e in self.kanten and self.kanten.index(e) != k:
+            raise ValueError(f"Kante {von + 1}–{bis + 1} existiert bereits")
+        self.kanten[k] = e
+        self._aufraeumen()
+
+    def _aufraeumen(self) -> None:
+        seen: list[tuple[int, int]] = []
+        for a, b in self.kanten:
+            e = _norm(a, b)
+            if a != b and e not in seen:
+                seen.append(e)
+        self.kanten = sorted(seen)
+
+    # ------------------------------------------------------------------ Auswertung
+    def komponenten(self) -> list[int]:
+        """Komponenten-Nr. (1-basiert, nach erstem Knoten) je Knoten."""
+        n = len(self.knoten)
+        parent = list(range(n))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        for a, b in self.kanten:
+            parent[find(a)] = find(b)
+        nr: dict[int, int] = {}
+        return [nr.setdefault(find(i), len(nr) + 1) for i in range(n)]
+
+    def pruefen(self) -> list[str]:
+        """Hinweise (keine Fehler) zum aktuellen Stand."""
+        out = []
+        n = len(self.knoten)
+        if n < 2:
+            out.append("mindestens 2 Knoten nötig (.lue)")
+        grad = np.zeros(n, dtype=int)
+        for a, b in self.kanten:
+            grad[a] += 1
+            grad[b] += 1
+        iso = [str(i + 1) for i in range(n) if grad[i] == 0]
+        if iso and n > 1:
+            out.append("Knoten ohne Kante: " + ", ".join(iso))
+        if n:
+            pts = np.round(np.array(self.knoten)[:, :2], 4)
+            _, inv, cnt = np.unique(pts, axis=0, return_inverse=True, return_counts=True)
+            dup = [str(i + 1) for i in range(n) if cnt[inv.ravel()[i]] > 1]
+            if dup:
+                out.append("gleiche Lage: Knoten " + ", ".join(dup))
+        return out
+
+    def als_dict(self) -> dict[str, Any]:
+        return {"knoten_bearbeitet": [{"Nr": i + 1, "QG": q, "HG": h, "s": s}
+                                      for i, (q, h, s) in enumerate(self.knoten)],
+                "kanten_bearbeitet": [[a + 1, b + 1] for a, b in self.kanten]}
+
+
+def _norm(a: int, b: int) -> tuple[int, int]:
+    return (a, b) if a <= b else (b, a)
+
+
+# ---------------------------------------------------------------------- Speichern
+def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
+    """Schreibt die bearbeitete Engstelle E<nr> einer Sektion zurück:
+    <stem>_E<nr>.csv (Knoten), <stem>_E<nr>_kanten.csv, <stem>_E<nr>.lue (falls Vorlage) und den JSON-Bericht.
+    Aktualisiert `res` (Report und lue_objekte). Rückgabe: geschriebene Dateien."""
+    if len(ks.knoten) < 2:
+        raise ValueError("Eine Engstelle braucht mindestens 2 Knoten")
+    rep = res.report
+    station = float(rep["station_m"])
+    objs = rep["engstellen"]["objekte"]
+    o = next(x for x in objs if x["nr"] == nr)
+    stem = Path(rep["outputs"]["json"][:-len(".json")])
+    written: list[Path] = []
+
+    # Knoten-CSV: Kopf der bisherigen Datei übernehmen
+    fn = Path(f"{stem}_E{nr:02d}.csv")
+    hdr: list[str] = []
+    if fn.exists():
+        for ln in fn.read_text(encoding="utf-8").splitlines():
+            if not ln.startswith("#"):
+                break
+            if not ln.startswith("# Kette,") and not ln.startswith("# manuell bearbeitet"):
+                hdr.append(ln[2:] if ln.startswith("# ") else ln[1:])
+    stamp = datetime.now().isoformat(timespec="seconds")
+    hdr += [f"manuell bearbeitet: {stamp}; Knoten-Nr. wie in der .lue, Kanten in _E{nr:02d}_kanten.csv"]
+    komp = ks.komponenten()
+    data = np.array([(komp[i], i + 1, q, h, s, station + s) for i, (q, h, s) in enumerate(ks.knoten)],
+                    dtype=np.float64).reshape(-1, 6)
+    np.savetxt(fn, data, delimiter=",", fmt=["%d", "%d", "%.4f", "%.4f", "%.4f", "%.4f"],
+               header="\n".join(hdr) + "\nKette,Knoten,QG,HG,s,Station", comments="# ")
+    written.append(fn)
+
+    fk = Path(f"{stem}_E{nr:02d}_kanten.csv")
+    np.savetxt(fk, np.array([(k + 1, a + 1, b + 1) for k, (a, b) in enumerate(ks.kanten)],
+                            dtype=np.int64).reshape(-1, 3),
+               delimiter=",", fmt="%d", header="Kante,Von,Bis (Knoten-Nr. wie in der .lue)", comments="# ")
+    written.append(fk)
+
+    # .lue
+    lo_idx = next((i for i, lo in enumerate(res.lue_objekte) if getattr(lo, "nr", None) == nr), None)
+    if lo_idx is not None and res.lue_vorlage is not None:
+        import lue as LUE
+        lo = replace(res.lue_objekte[lo_idx], knoten=[(q, h, station + s) for q, h, s in ks.knoten],
+                     kanten=[(a + 1, b + 1) for a, b in ks.kanten])
+        res.lue_objekte[lo_idx] = lo
+        fl = Path(f"{stem}_E{nr:02d}.lue")
+        LUE.write_lue(fl, [lo], LUE.LueVorlage.from_file(res.lue_vorlage))
+        written.append(fl)
+
+    # Bericht
+    o.update(ks.als_dict())
+    o["bearbeitet"] = stamp
+    o["anzahl_knoten"] = len(ks.knoten)
+    fj = Path(rep["outputs"]["json"])
+    if fj.exists():
+        from verebnen import write_json
+        rep_file = {k: v for k, v in rep.items()}
+        rep_file["outputs"] = {k: v for k, v in rep["outputs"].items() if k != "json"}
+        write_json(fj, rep_file)
+        written.append(fj)
+    return written

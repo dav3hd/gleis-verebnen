@@ -22,6 +22,22 @@ python gui.py <ordner>   # Ordner direkt laden
 - **Ergebnisse je Sektion** (Zeile anklicken): Kontrollplot, Engstellen-Tabelle (Seitenabstand, Einragtiefe,
   Knoten), Kontrollen und Protokoll. Ausgabe standardmäßig in `<Eingabeordner>/auswertung`.
 - Die Auswertung nutzt denselben Rechenkern wie die Kommandozeile (`verebnen.process_pair`).
+- **Knoten-Editor** (Reiter Engstellen → „Knoten bearbeiten …“ oder Doppelklick auf eine Engstelle):
+  eigenes Fenster mit Knotentabelle (Nr, QG, HG, s), Kantentabelle (Nr, Von, Bis) und Kontrollgrafik mit den
+  Messpunkten des Schnitts.
+  - Werte direkt in der Tabelle ändern (Komma oder Punkt).
+  - *Knoten einfügen*: hinter dem markierten Knoten. Liegt dort eine Kante, wird sie in der Mitte geteilt.
+  - *Knoten löschen*: Die Nachbarn werden auf Wunsch verbunden.
+  - *Verbinden*: zwei markierte Knoten mit einer neuen Kante verbinden. *Kante löschen* entfernt eine Kante.
+    Von/Bis lassen sich in der Kantentabelle auch direkt ändern.
+  - *Einrasten*: markierte Knoten auf den nächsten Messpunkt setzen.
+  - Grafik: Klick wählt einen Knoten, Strg+Klick mehrere, Ziehen verschiebt. Doppelklick setzt einen neuen
+    Knoten, der an den markierten angeschlossen wird. Zoom und Verschieben über die Werkzeugleiste.
+  - Rückgängig (Strg+Z), Zurücksetzen.
+  - *Speichern* überschreibt `_E01.csv`, `_E01.lue` und `engstellen_gesamt.lue` und schreibt
+    `_E01_kanten.csv` (Kante, Von, Bis). Im JSON-Bericht stehen `knoten_bearbeitet`/`kanten_bearbeitet`;
+    die automatisch erkannten Knoten bleiben dort erhalten. Die Knoten-Nr. entspricht der .lue.
+  - In der .lue werden beliebige Kanten als Satz 5003 (Kante-Nr, Von, Bis) geschrieben.
 
 ## Aufruf (Kommandozeile)
 ```
@@ -114,7 +130,7 @@ JSON-Bericht, optional LAZ mit X=QG, Y=HG, Z=s. Dazu `zusammenfassung.json` für
 
 ## Tests / Demo
 ```
-pytest test_verebnen.py test_engstellen.py test_gui.py test_lue.py
+pytest test_verebnen.py test_engstellen.py test_gui.py test_lue.py test_knoten.py
 python make_demo.py demo_daten && python verebnen.py demo_daten -o ausgabe --laz-out --denoise
 ```
 `make_demo.py` erzeugt synthetische Querschnitte aus der Beispiel-Meta, inklusive verstreuter Rauschpunkte über dem Gleis.

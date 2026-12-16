@@ -1,0 +1,406 @@
+"""Knoten-Editor: Knoten und Kanten einer Engstelle als Tabelle bearbeiten, mit Kontrollgrafik.
+
+- Knotentabelle (Nr, QG, HG, s): Werte direkt ändern (Komma oder Punkt).
+- Kantentabelle (Nr, Von, Bis): Knotennummern ändern.
+- Knoten einfügen / löschen, zwei markierte Knoten mit neuer Kante verbinden, Kanten löschen.
+- Grafik: Klick wählt den nächsten Knoten (Strg = hinzufügen), Ziehen verschiebt ihn,
+  Doppelklick setzt einen neuen Knoten (verbunden mit dem markierten).
+- Rückgängig (Strg+Z), Zurücksetzen, Speichern (CSV, Kanten-CSV, .lue, JSON).
+"""
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+from matplotlib.figure import Figure
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton,
+    QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+import knoten as K
+
+PICK_PX = 10          # Fangradius in Pixeln für Klick auf Knoten
+
+
+def _zahl(text: str) -> float:
+    return float(text.strip().replace(",", "."))
+
+
+class KnotenEditor(QDialog):
+    gespeichert = Signal(int, int)        # (Tabellenzeile der Sektion, Engstellen-Nr.)
+
+    def __init__(self, res: Any, nr: int, row: int = -1, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.res, self.nr, self.row = res, nr, row
+        rep = res.report
+        self.station = float(rep["station_m"])
+        obj = next(o for o in rep["engstellen"]["objekte"] if o["nr"] == nr)
+        self.seite = obj["seite"]
+        lo = next((x for x in res.lue_objekte if getattr(x, "nr", None) == nr), None)
+        self.ks = (K.KnotenSatz.aus_lue_objekt(lo, self.station) if lo is not None and "knoten_bearbeitet" not in obj
+                   else K.KnotenSatz.aus_report_objekt(obj))
+        self.original = self.ks.kopie()
+        self.profil = np.array(rep["engstellen"]["profil"])
+        self.punkte = res.eng_punkte
+        self.undo: list[K.KnotenSatz] = []
+        self.geaendert = False
+        self._refreshing = False
+        self._drag: int | None = None
+        self.mit_lue = lo is not None and res.lue_vorlage is not None
+
+        self.setWindowTitle(f"Knoten E{nr:02d} – {rep['name']}")
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.resize(980, 600)
+        self._build()
+        self._refresh(view=True)
+
+    # ------------------------------------------------------------------ UI
+    def _build(self) -> None:
+        lay = QVBoxLayout(self)
+        split = QSplitter(Qt.Horizontal)
+
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(QLabel(f"<b>Knoten</b> (QG rechts positiv, km = {self.station:.3f} + s)"))
+        self.t_kn = QTableWidget(0, 4)
+        self.t_kn.setHorizontalHeaderLabels(["Nr", "QG [m]", "HG [m]", "s [m]"])
+        self.t_kn.verticalHeader().setVisible(False)
+        self.t_kn.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.t_kn.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.t_kn.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.t_kn.itemChanged.connect(self._kn_changed)
+        self.t_kn.itemSelectionChanged.connect(lambda: self._draw(view=False))
+        ll.addWidget(self.t_kn, 3)
+        r = QHBoxLayout()
+        self.b_ins = QPushButton("Knoten einfügen")
+        self.b_ins.setToolTip("Hinter dem markierten Knoten; liegt dort eine Kante, wird sie in der Mitte geteilt")
+        self.b_ins.clicked.connect(self.knoten_einfuegen)
+        self.b_del = QPushButton("Knoten löschen")
+        self.b_del.clicked.connect(self.knoten_loeschen)
+        self.b_con = QPushButton("Verbinden")
+        self.b_con.setToolTip("Zwei markierte Knoten mit einer neuen Kante verbinden")
+        self.b_con.clicked.connect(self.verbinden)
+        self.b_snap = QPushButton("Einrasten")
+        self.b_snap.setToolTip("Markierte Knoten auf den nächsten Messpunkt setzen")
+        self.b_snap.clicked.connect(self.einrasten)
+        self.b_snap.setEnabled(self.punkte is not None and len(self.punkte) > 0)
+        for b in (self.b_ins, self.b_del, self.b_con, self.b_snap):
+            r.addWidget(b)
+        ll.addLayout(r)
+        self.c_nb = QCheckBox("beim Löschen Nachbarknoten verbinden")
+        self.c_nb.setChecked(True)
+        ll.addWidget(self.c_nb)
+
+        ll.addWidget(QLabel("<b>Kanten</b>"))
+        self.t_ka = QTableWidget(0, 3)
+        self.t_ka.setHorizontalHeaderLabels(["Nr", "Von", "Bis"])
+        self.t_ka.verticalHeader().setVisible(False)
+        self.t_ka.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.t_ka.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.t_ka.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.t_ka.itemChanged.connect(self._ka_changed)
+        self.t_ka.itemSelectionChanged.connect(lambda: self._draw(view=False))
+        ll.addWidget(self.t_ka, 2)
+        self.b_kdel = QPushButton("Kante löschen")
+        self.b_kdel.clicked.connect(self.kanten_loeschen)
+        ll.addWidget(self.b_kdel)
+        split.addWidget(left)
+
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.fig = Figure(figsize=(5, 4), tight_layout=True)
+        self.ax = self.fig.add_subplot(111)
+        self.canvas = FigureCanvasQTAgg(self.fig)
+        self.toolbar = NavigationToolbar2QT(self.canvas, right)
+        rl.addWidget(self.toolbar)
+        rl.addWidget(self.canvas, 1)
+        rl.addWidget(QLabel("Klick: Knoten wählen (Strg: mehrere) · Ziehen: verschieben · "
+                            "Doppelklick: neuer Knoten (an markierten angeschlossen)"))
+        self.canvas.mpl_connect("button_press_event", self._press)
+        self.canvas.mpl_connect("motion_notify_event", self._motion)
+        self.canvas.mpl_connect("button_release_event", self._release)
+        split.addWidget(right)
+        split.setSizes([400, 580])
+        lay.addWidget(split, 1)
+
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+        bar = QHBoxLayout()
+        self.b_undo = QPushButton("Rückgängig")
+        self.b_undo.clicked.connect(self.rueckgaengig)
+        self.b_reset = QPushButton("Zurücksetzen")
+        self.b_reset.clicked.connect(self.zuruecksetzen)
+        self.b_save = QPushButton("Speichern")
+        self.b_save.setDefault(True)
+        self.b_save.clicked.connect(self.speichern)
+        b_close = QPushButton("Schließen")
+        b_close.clicked.connect(self.close)
+        bar.addWidget(self.b_undo)
+        bar.addWidget(self.b_reset)
+        bar.addStretch(1)
+        bar.addWidget(self.b_save)
+        bar.addWidget(b_close)
+        lay.addLayout(bar)
+        QShortcut(QKeySequence.Undo, self, activated=self.rueckgaengig)
+        QShortcut(QKeySequence.Delete, self.t_kn, activated=self.knoten_loeschen)
+        QShortcut(QKeySequence.Delete, self.t_ka, activated=self.kanten_loeschen)
+
+    # ------------------------------------------------------------------ Hilfen
+    def _merken(self) -> None:
+        self.undo.append(self.ks.kopie())
+        del self.undo[:-200]
+        self.geaendert = True
+
+    def ausgewaehlte_knoten(self) -> list[int]:
+        return sorted({i.row() for i in self.t_kn.selectionModel().selectedRows()})
+
+    def ausgewaehlte_kanten(self) -> list[int]:
+        return sorted({i.row() for i in self.t_ka.selectionModel().selectedRows()})
+
+    def waehle_knoten(self, idx: list[int]) -> None:
+        self.t_kn.clearSelection()
+        mode = self.t_kn.selectionMode()
+        self.t_kn.setSelectionMode(QAbstractItemView.MultiSelection)
+        for i in idx:
+            if 0 <= i < self.t_kn.rowCount():
+                self.t_kn.selectRow(i)
+        self.t_kn.setSelectionMode(mode)
+        if idx:
+            self.t_kn.scrollToItem(self.t_kn.item(idx[-1], 0))
+
+    def _refresh(self, view: bool = False, auswahl: list[int] | None = None) -> None:
+        self._refreshing = True
+        sel = self.ausgewaehlte_knoten() if auswahl is None else auswahl
+        self.t_kn.setRowCount(len(self.ks.knoten))
+        for i, (q, h, s) in enumerate(self.ks.knoten):
+            for c, v in enumerate((str(i + 1), f"{q:.3f}", f"{h:.3f}", f"{s:.3f}")):
+                it = QTableWidgetItem(v)
+                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if c == 0:
+                    it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+                self.t_kn.setItem(i, c, it)
+        self.t_ka.setRowCount(len(self.ks.kanten))
+        for k, (a, b) in enumerate(self.ks.kanten):
+            for c, v in enumerate((str(k + 1), str(a + 1), str(b + 1))):
+                it = QTableWidgetItem(v)
+                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if c == 0:
+                    it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+                self.t_ka.setItem(k, c, it)
+        self._refreshing = False
+        self.waehle_knoten(sel)
+        hinweise = self.ks.pruefen()
+        txt = (f"{len(self.ks.knoten)} Knoten, {len(self.ks.kanten)} Kanten · Seite {self.seite} · "
+               + ("schreibt CSV, Kanten-CSV, .lue und JSON" if self.mit_lue
+                  else "schreibt CSV, Kanten-CSV und JSON (keine LUE-Vorlage)"))
+        if self.geaendert:
+            txt += " · <b>ungespeichert</b>"
+        if hinweise:
+            txt += '<br><span style="color:#b3261e">' + " · ".join(hinweise) + "</span>"
+        self.info.setText(txt)
+        self.b_undo.setEnabled(bool(self.undo))
+        self._draw(view=view)
+
+    def _draw(self, view: bool = False) -> None:
+        ax = self.ax
+        xl, yl = ax.get_xlim(), ax.get_ylim()
+        ax.clear()
+        if self.punkte is not None and len(self.punkte):
+            ax.scatter(self.punkte[:, 0], self.punkte[:, 1], s=0.5, c="0.65", linewidths=0, rasterized=True)
+        if len(self.profil):
+            pr = np.vstack([self.profil, self.profil[:1]])
+            ax.plot(pr[:, 0], pr[:, 1], "--", c="tab:red", lw=0.8)
+        kn = np.array(self.ks.knoten).reshape(-1, 3)
+        sel_k = set(self.ausgewaehlte_kanten())
+        for k, (a, b) in enumerate(self.ks.kanten):
+            ax.plot(kn[[a, b], 0], kn[[a, b], 1], "-", c="tab:orange" if k in sel_k else "tab:blue",
+                    lw=3 if k in sel_k else 1.5, zorder=3)
+        if len(kn):
+            sel = self.ausgewaehlte_knoten()
+            ax.plot(kn[:, 0], kn[:, 1], "o", c="tab:blue", ms=5, zorder=4)
+            if sel:
+                ax.plot(kn[sel, 0], kn[sel, 1], "o", mfc="none", mec="tab:orange", ms=11, mew=2, zorder=5)
+            for i, (q, h, _) in enumerate(kn):
+                ax.annotate(str(i + 1), (q, h), textcoords="offset points", xytext=(4, 4), fontsize=8, zorder=6)
+        ax.set_aspect("equal", adjustable="box")
+        ax.grid(alpha=0.3)
+        ax.set_xlabel("QG [m]", fontsize=9)
+        ax.set_ylabel("HG [m]", fontsize=9)
+        ax.tick_params(labelsize=8)
+        if view and len(kn):
+            m = 0.15
+            ax.set_xlim(kn[:, 0].min() - m, kn[:, 0].max() + m)
+            ax.set_ylim(kn[:, 1].min() - m, kn[:, 1].max() + m)
+        elif not view:
+            ax.set_xlim(xl)
+            ax.set_ylim(yl)
+        self.canvas.draw_idle()
+
+    # ------------------------------------------------------------------ Tabellen
+    def _kn_changed(self, it: QTableWidgetItem) -> None:
+        if self._refreshing:
+            return
+        i, c = it.row(), it.column()
+        try:
+            v = _zahl(it.text())
+            old = self.ks.kopie()
+            self.ks.setze(i, c - 1, v)
+            self.undo.append(old)
+            self.geaendert = True
+        except ValueError:
+            QMessageBox.warning(self, self.windowTitle(), f"Ungültige Zahl: {it.text()!r}")
+        self._refresh(auswahl=[i])
+
+    def _ka_changed(self, it: QTableWidgetItem) -> None:
+        if self._refreshing:
+            return
+        k = it.row()
+        try:
+            von = int(self.t_ka.item(k, 1).text()) - 1
+            bis = int(self.t_ka.item(k, 2).text()) - 1
+            old = self.ks.kopie()
+            self.ks.kante_setzen(k, von, bis)
+            self.undo.append(old)
+            self.geaendert = True
+        except ValueError as exc:
+            QMessageBox.warning(self, self.windowTitle(), f"Kante ungültig: {exc}")
+        self._refresh()
+
+    # ------------------------------------------------------------------ Aktionen
+    def knoten_einfuegen(self) -> None:
+        sel = self.ausgewaehlte_knoten()
+        self._merken()
+        neu = self.ks.einfuegen_nach(sel[-1] if sel else None)
+        self._refresh(auswahl=[neu])
+
+    def knoten_loeschen(self) -> None:
+        sel = self.ausgewaehlte_knoten()
+        if not sel:
+            return
+        self._merken()
+        self.ks.loeschen(sel, self.c_nb.isChecked())
+        self._refresh(auswahl=[min(sel[0], len(self.ks.knoten) - 1)] if self.ks.knoten else [])
+
+    def verbinden(self) -> None:
+        sel = self.ausgewaehlte_knoten()
+        if len(sel) != 2:
+            QMessageBox.information(self, self.windowTitle(), "Bitte genau zwei Knoten markieren.")
+            return
+        old = self.ks.kopie()
+        if self.ks.verbinden(*sel):
+            self.undo.append(old)
+            self.geaendert = True
+        else:
+            QMessageBox.information(self, self.windowTitle(), f"Kante {sel[0] + 1}–{sel[1] + 1} existiert bereits.")
+        self._refresh(auswahl=sel)
+
+    def kanten_loeschen(self) -> None:
+        sel = self.ausgewaehlte_kanten()
+        if not sel:
+            return
+        self._merken()
+        self.ks.kanten_loeschen(sel)
+        self._refresh()
+
+    def einrasten(self) -> None:
+        sel = self.ausgewaehlte_knoten()
+        if not sel or self.punkte is None or not len(self.punkte):
+            return
+        from scipy.spatial import cKDTree
+        tree = cKDTree(self.punkte)
+        self._merken()
+        for i in sel:
+            _, j = tree.query(self.ks.knoten[i][:2])
+            self.ks.knoten[i][0], self.ks.knoten[i][1] = map(float, self.punkte[j])
+        self._refresh(auswahl=sel)
+
+    def rueckgaengig(self) -> None:
+        if self.undo:
+            self.ks = self.undo.pop()
+            self.geaendert = True
+            self._refresh()
+
+    def zuruecksetzen(self) -> None:
+        self._merken()
+        self.ks = self.original.kopie()
+        self._refresh(view=True)
+
+    def speichern(self) -> bool:
+        try:
+            files = K.speichern(self.ks, self.res, self.nr)
+        except Exception as exc:
+            QMessageBox.warning(self, self.windowTitle(), f"Speichern nicht möglich:\n{exc}")
+            return False
+        self.geaendert = False
+        self.original = self.ks.kopie()
+        self._refresh()
+        self.info.setText(self.info.text() + "<br>gespeichert: " + ", ".join(f.name for f in files))
+        self.gespeichert.emit(self.row, self.nr)
+        return True
+
+    def closeEvent(self, ev: Any) -> None:  # noqa: N802
+        if self.geaendert:
+            r = QMessageBox.question(self, self.windowTitle(), "Änderungen speichern?",
+                                     QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+            if r == QMessageBox.Cancel or (r == QMessageBox.Save and not self.speichern()):
+                ev.ignore()
+                return
+        super().closeEvent(ev)
+
+    # ------------------------------------------------------------------ Maus
+    def _naechster(self, ev: Any) -> int | None:
+        if not self.ks.knoten or ev.x is None:
+            return None
+        kn = np.array(self.ks.knoten)[:, :2]
+        px = self.ax.transData.transform(kn)
+        d = np.hypot(px[:, 0] - ev.x, px[:, 1] - ev.y)
+        i = int(np.argmin(d))
+        return i if d[i] <= PICK_PX else None
+
+    def _press(self, ev: Any) -> None:
+        if ev.inaxes is not self.ax or self.toolbar.mode or ev.button != 1:
+            return
+        if ev.dblclick:
+            sel = self.ausgewaehlte_knoten()
+            self._merken()
+            neu = self.ks.einfuegen_nach(sel[-1] if len(sel) == 1 else None,
+                                         (ev.xdata, ev.ydata, self.ks.knoten[sel[-1]][2] if sel else 0.0),
+                                         verbinden=len(sel) == 1)
+            self._refresh(auswahl=[neu])
+            return
+        i = self._naechster(ev)
+        if i is None:
+            return
+        sel = self.ausgewaehlte_knoten()
+        if ev.key in ("control", "ctrl"):
+            sel = sorted(set(sel) ^ {i})
+        elif i not in sel:
+            sel = [i]
+        self.waehle_knoten(sel)
+        self._drag = i
+        self._drag_start = self.ks.kopie()
+        self._drag_moved = False
+
+    def _motion(self, ev: Any) -> None:
+        if self._drag is None or ev.inaxes is not self.ax or ev.xdata is None:
+            return
+        self.ks.knoten[self._drag][0] = round(float(ev.xdata), 4)
+        self.ks.knoten[self._drag][1] = round(float(ev.ydata), 4)
+        self._drag_moved = True
+        self._draw()
+
+    def _release(self, ev: Any) -> None:
+        if self._drag is None:
+            return
+        i, self._drag = self._drag, None
+        if self._drag_moved:
+            self.undo.append(self._drag_start)
+            self.geaendert = True
+            self._refresh(auswahl=[i])

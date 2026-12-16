@@ -194,6 +194,7 @@ class MainWindow(QMainWindow):
         self.settings = settings if settings is not None else QSettings("gleis-verebnen", "gui")
         self.entries: list[SectionEntry] = []
         self.results: dict[int, V.SectionResult] = {}
+        self.editoren: dict[tuple[int, int], Any] = {}
         self.thread: QThread | None = None
         self.worker: Worker | None = None
 
@@ -259,7 +260,23 @@ class MainWindow(QMainWindow):
         self.eng_table.verticalHeader().setVisible(False)
         self.eng_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.eng_table.horizontalHeader().setStretchLastSection(True)
-        self.tabs.addTab(self.eng_table, "Engstellen")
+        self.eng_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.eng_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.eng_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.eng_table.cellDoubleClicked.connect(lambda r, c: self.knoten_bearbeiten(r))
+        eng_box = QWidget()
+        el = QVBoxLayout(eng_box)
+        el.setContentsMargins(0, 0, 0, 0)
+        eb = QHBoxLayout()
+        self.b_knoten = QPushButton("Knoten bearbeiten …")
+        self.b_knoten.setToolTip("Knoten und Kanten der markierten Engstelle als Tabelle bearbeiten "
+                                 "(auch per Doppelklick auf die Zeile)")
+        self.b_knoten.clicked.connect(lambda: self.knoten_bearbeiten(self.eng_table.currentRow()))
+        eb.addWidget(self.b_knoten)
+        eb.addStretch(1)
+        el.addLayout(eb)
+        el.addWidget(self.eng_table)
+        self.tabs.addTab(eng_box, "Engstellen")
         self.chk_table = QTableWidget(0, 5)
         self.chk_table.setHorizontalHeaderLabels(["Kontrolle", "Wert", "Abweichung", "Toleranz", "Status"])
         self.chk_table.verticalHeader().setVisible(False)
@@ -592,6 +609,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, f"Einstellungen ungültig:\n{exc}")
             return
         self._save_settings()
+        betroffen = [(k, ed) for k, ed in self.editoren.items() if any(k[0] == j for j, _ in jobs)]
+        if any(ed.isVisible() and ed.geaendert for _, ed in betroffen) and QMessageBox.question(
+                self, APP_NAME, "Im Knoten-Editor gibt es ungespeicherte Änderungen. Die Neuauswertung "
+                "verwirft sie. Trotzdem auswerten?") != QMessageBox.Yes:
+            return
+        for (r, nr), ed in betroffen:              # Ergebnis wird neu berechnet -> Editor schließen
+                ed.geaendert = False
+                ed.close()
+                del self.editoren[(r, nr)]
         for r, _ in jobs:
             self.results.pop(r, None)
             self._set_status(r, "wartet", None)
@@ -678,7 +704,7 @@ class MainWindow(QMainWindow):
             ks = o["kleinster_seitenabstand"]
             vals = [f"E{o['nr']:02d}", o["seite"], f"{ks['abstand_gleisachse_m']:.3f}", f"{ks['HG']:+.3f}",
                     f"{o['niedrigster_punkt']['HG']:+.3f}", f"{o['einragtiefe_m']:.3f}", o["anzahl_knoten"],
-                    o["hinweis"]]
+                    "; ".join(x for x in (o["hinweis"], "manuell bearbeitet" if o.get("bearbeitet") else "") if x)]
             for c, v in enumerate(vals):
                 self.eng_table.setItem(i, c, _item(v, align_right=c in (2, 3, 4, 5, 6)))
         self.tabs.setTabText(1, f"Engstellen ({len(objs)})" if eng else "Engstellen")
@@ -694,6 +720,45 @@ class MainWindow(QMainWindow):
                 if k == 4:
                     it.setBackground(OK_COLOR if c["ok"] else WARN_COLOR)
                 self.chk_table.setItem(i, k, it)
+
+    # ---------------------------------------------------------------- Knoten-Editor
+    def knoten_bearbeiten(self, eng_row: int):
+        from knoten_editor import KnotenEditor
+        row = self.table.currentRow()
+        res = self.results.get(row)
+        if res is None or res.error or eng_row < 0:
+            QMessageBox.information(self, APP_NAME, "Bitte zuerst eine ausgewertete Engstelle markieren.")
+            return None
+        objs = (res.report.get("engstellen") or {}).get("objekte", [])
+        if eng_row >= len(objs):
+            return None
+        nr = objs[eng_row]["nr"]
+        key = (row, nr)
+        ed = self.editoren.get(key)
+        if ed is None or not ed.isVisible():
+            ed = KnotenEditor(res, nr, row, self)
+            ed.gespeichert.connect(self._knoten_gespeichert)
+            self.editoren[key] = ed
+        ed.show()
+        ed.raise_()
+        ed.activateWindow()
+        return ed
+
+    def _knoten_gespeichert(self, row: int, nr: int) -> None:
+        res = self.results.get(row)
+        if res is None:
+            return
+        self._append_log(f"{res.name}: Knoten von E{nr:02d} manuell bearbeitet und gespeichert", logging.INFO)
+        vorlage = res.lue_vorlage
+        if vorlage is not None:
+            done = [self.results[r] for r in sorted(self.results)
+                    if not self.results[r].error and self.results[r].lue_vorlage == vorlage]
+            out = Path(res.report["outputs"]["json"]).parent
+            fn = V.write_lue_gesamt(done, out, vorlage)
+            if fn:
+                self._append_log(f"Gesamt-.lue aktualisiert: {fn}", logging.INFO)
+        if self.table.currentRow() == row:
+            self._show_selected()
 
     def _append_log(self, text: str, level: int) -> None:
         if level >= logging.ERROR:

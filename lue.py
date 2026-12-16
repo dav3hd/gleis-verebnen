@@ -113,6 +113,13 @@ class LueObjekt:
     messdatum: date | None = None
     objektart: str | None = None
     hinweise: list[str] = field(default_factory=list)
+    kanten: list[tuple[int, int]] | None = None  # Kanten (von, bis), Knoten 1-basiert; None = Kette 1-2-3-…
+    nr: int | None = None                         # Nr. der Engstelle in der Sektion (E01 -> 1)
+
+    def kanten_oder_kette(self) -> list[tuple[int, int]]:
+        if self.kanten is not None:
+            return list(self.kanten)
+        return [(i, i + 1) for i in range(1, len(self.knoten))]
 
 
 def lue_lines(objekte: list[LueObjekt], v: LueVorlage, heute: date | None = None) -> list[str]:
@@ -159,8 +166,11 @@ def lue_lines(objekte: list[LueObjekt], v: LueVorlage, heute: date | None = None
             out.append(ln)
 
         lbase = v.linie[:FELDER["objekt_nr"][0]]
-        for i in range(1, n):
-            out.append(f"{lbase}{idx:>10}{i:4d}{i * 10:5d}{(i + 1) * 100 + 1:6d}")
+        for i, (von, bis) in enumerate(o.kanten_oder_kette(), 1):
+            if not (1 <= von <= n and 1 <= bis <= n) or von == bis:
+                raise ValueError(f"ungültige Kante {von}-{bis} bei {n} Knoten")
+            # Satz 5003: Kante-Nr, Von-Knoten, '0', Bis-Knoten, '01' (Kennungen wie im Beispiel)
+            out.append(f"{lbase}{idx:>10}{i:4d}{von:4d}0{bis:4d}01")
     return out
 
 
@@ -181,6 +191,16 @@ def read_lue_knoten(path: str | Path) -> dict[int, list[tuple[float, float, floa
     return res
 
 
+def read_lue_kanten(path: str | Path) -> dict[int, list[tuple[int, int]]]:
+    """Liest die Kanten (von, bis; Knoten 1-basiert) je Objekt aus einer .lue-Datei."""
+    res: dict[int, list[tuple[int, int]]] = {}
+    a, b = FELDER["objekt_nr"]
+    for ln in Path(path).read_text(encoding="cp1252").splitlines():
+        if ln.startswith("5003"):
+            res.setdefault(int(ln[a:b]), []).append((int(ln[b + 4:b + 8]), int(ln[b + 9:b + 13])))
+    return res
+
+
 def objekt_aus_engstelle(meta: object, frame: object, e: object, half_len: float,
                          objektart: str | None = None) -> LueObjekt:
     """Baut ein LueObjekt aus einer erkannten Engstelle (engstellen.Engstelle) und der Sektion."""
@@ -194,12 +214,17 @@ def objekt_aus_engstelle(meta: object, frame: object, e: object, half_len: float
     p0 = frame.c[:2] + (km0 - station) * th
     # alle Ketten in Reihenfolge zu einer Knotenliste (Engstellen haben meist genau eine Kette)
     knoten: list[tuple[float, float, float]] = []
+    kanten: list[tuple[int, int]] = []          # nur innerhalb einer Kette, Ketten nicht verbinden
     for k, ks in zip(e.ketten, e.ketten_s or [np.zeros(len(k)) for k in e.ketten]):
+        start = len(knoten)
         for (qg, hg), s in zip(k, ks):
             knoten.append((float(qg), float(hg), station + float(s)))
+        kanten += [(i + 1, i + 2) for i in range(start, len(knoten) - 1)]
     # Reihenfolge wie im Beispiel: vom gleisnächsten unteren Punkt nach außen
     if knoten and abs(knoten[0][0]) > abs(knoten[-1][0]):
         knoten.reverse()
+        n = len(knoten)
+        kanten = sorted((n + 1 - b, n + 1 - a) for a, b in kanten)
     seite = "L" if e.seite == "links" else "R"
     hinweise = []
     if e.seite == "überspannend":
@@ -220,7 +245,7 @@ def objekt_aus_engstelle(meta: object, frame: object, e: object, half_len: float
             md = None
     return LueObjekt(km_beginn=km0, km_ende=km1, knoten=knoten, seite=seite, ueberhoehung_mm=int(u),
                      rechtswert=float(p0[0]), hochwert=float(p0[1]), messdatum=md, objektart=objektart,
-                     hinweise=hinweise)
+                     hinweise=hinweise, kanten=kanten, nr=int(e.nr))
 
 
 def azimut_gon(t: object) -> float:

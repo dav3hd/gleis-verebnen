@@ -489,6 +489,11 @@ class SectionResult:
     report: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     lue_objekte: list[Any] = field(default_factory=list)
+    eng_punkte: np.ndarray | None = None   # Messpunkte (QG, HG) im Engstellen-Fenster, für den Knoten-Editor
+    lue_vorlage: Path | None = None
+
+
+EDITOR_MAX_PUNKTE = 200_000
 
 
 def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult:
@@ -549,6 +554,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
     n_out = len(qg)
 
     eng: dict[str, Any] | None = None
+    eng_punkte: np.ndarray | None = None
     if opt.engstellen:
         import engstellen as E
         sel = np.ones(n_out, dtype=bool) if noise is None else ~noise   # Rauschpunkte nicht verwenden
@@ -558,6 +564,13 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
             raise ValueError(f"unbekannter Engstellen-Modus {opt.eng_modus!r}")
         t0 = time.perf_counter()
         eng = E.detect(qg[sel], hg[sel], opt.eng_params, s=s[sel])
+        (fq0, fq1), (fh0, fh1) = eng["fenster"]["QG"], eng["fenster"]["HG"]
+        qs, hs = qg[sel], hg[sel]
+        win = (qs >= fq0) & (qs <= fq1) & (hs >= fh0) & (hs <= fh1)
+        eng_punkte = np.column_stack([qs[win], hs[win]])
+        if len(eng_punkte) > EDITOR_MAX_PUNKTE:
+            eng_punkte = eng_punkte[np.random.default_rng(0).choice(len(eng_punkte), EDITOR_MAX_PUNKTE,
+                                                                    replace=False)]
         eng["modus"] = opt.eng_modus
         eng["schnitt_m"] = opt.eng_schnitt if opt.eng_modus == "schnitt" else None
         log.info("Engstellen (%s): %d Objekt(e) ragen in das Bezugsprofil (%d Objekte im Fenster, %.2f s)",
@@ -662,7 +675,8 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
     write_json(Path(f"{stem}.json"), report)
     report["outputs"]["json"] = f"{stem}.json"
     log.info("Kontrollen: %s", "alle OK" if all_ok else "WARNUNGEN – siehe Bericht")
-    return SectionResult(name, all_ok, report, lue_objekte=lue_objekte)
+    return SectionResult(name, all_ok, report, lue_objekte=lue_objekte, eng_punkte=eng_punkte,
+                         lue_vorlage=opt.lue_vorlage)
 
 
 def _alpha_alternatives(meta: Meta, frame: Frame) -> dict[str, float | None]:
