@@ -157,6 +157,9 @@ def test_editor_end_to_end(app, tmp_path: Path, monkeypatch) -> None:
     o = rep["engstellen"]["objekte"][0]
     assert o["anzahl_knoten"] == n0 + 1 and "bearbeitet" in o and len(o["kanten_bearbeitet"]) == len(ka)
     assert "manuell bearbeitet" in w.eng_table.item(0, 7).text()
+    import kor as KOR
+    kp = KOR.read_kor(out / "engstellen.kor")
+    assert [p[0] for p in kp] == list(range(1000, 1000 + n0 + 2))     # Gleispunkt + bearbeitete Knoten
 
     # erneut öffnen -> bearbeiteter Stand
     ed.close()

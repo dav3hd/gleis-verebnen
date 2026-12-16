@@ -47,7 +47,8 @@ python verebnen.py <ordner | datei.meta | datei.laz ...> -o ausgabe \
     [--engstellen [--profil datei.txt | --profil-halbbreite 2.60 --profil-hmin 0.00 --profil-hmax 5.00
                    --profil-gleis-halbbreite 1.00 --profil-hmin-gleis 0.05]
                   [--eng-modus schnitt|huelle] [--eng-schnitt 0.25] [--eng-vereinfachung 0.03]
-                  [--eng-dichte 0.05] [--lue-vorlage vorlage.lue [--lue-objektart Bstg]]]
+                  [--eng-dichte 0.05] [--no-kor] [--kor-s-behalten] [--kor-nur-engstellen]
+                  [--lue-vorlage vorlage.lue [--lue-objektart Bstg]]]
 ```
 Ein Ordner wird im Batch-Modus verarbeitet (alle Paare `<name>.meta` / `<name>.laz`).
 
@@ -103,7 +104,26 @@ Einragtiefe, kleinsten Seitenabstand zur Gleisachse, niedrigsten Punkt und Bezug
 `ENGSTELLEN`/`PROFIL` in der DXF, die Darstellung im PNG und der Abschnitt `engstellen` im JSON-Bericht.
 Rauschpunkte aus `--denoise` werden nicht verwendet.
 
-### `.lue`-Ausgabe (`--lue-vorlage`)
+### `.kor`-Ausgabe (Standard, `engstellen.kor`)
+Alle ausgewerteten Profile eines Laufs stehen in einer ASCII-Datei, eine Zeile je Punkt:
+```
+Nummer      X (Rechtswert)  Y (Hochwert)   Z (Höhe)   Text
+1000         4477079.5858   5703127.7326    96.8824   -iueb-3.1-sp1436.5
+1001         4477080.6367   5703128.8997    96.8874   -iueb-3.1-sp1436.5
+```
+- **Nummern:** Profil k (in Stationierungsfolge 1, 2, 3 …) erhält den Block k·1000. k·1000 ist der Gleispunkt
+  (Gleismitte SOK = `TrackCenter_m`), k·1000 + i der i-te Punkt der Engstellenzeichnung (höchstens 999).
+  Mehrere Engstellen eines Profils werden nacheinander durchnummeriert (E01, E02 …). Jede Kette beginnt am
+  gleisnächsten Ende, bearbeitete Engstellen in der Reihenfolge des Knoten-Editors.
+- **X, Y, Z:** Weltkoordinaten im System der Punktwolke, aus QG/HG zurückgerechnet. Standardmäßig liegen die
+  Punkte in der Profilebene (s = 0); `--kor-s-behalten` setzt sie an die tatsächliche Lage des Messpunkts.
+- **Text:** `-iueb<Ist-Überhöhung>-sp<Ist-Spurweite>` in mm, aus `Cant_m` und `Gauge_m` der .meta.
+  Die Überhöhung ist negativ, wenn die rechte Schiene höher liegt.
+- Profile ohne Engstelle erscheinen nur mit dem Gleispunkt; `--kor-nur-engstellen` lässt sie weg.
+  `--no-kor` schaltet die Ausgabe ab.
+- Nach dem Speichern im Knoten-Editor wird die .kor neu geschrieben.
+
+### `.lue`-Ausgabe (optional, `--lue-vorlage`)
 Mit einer Vorlage-`.lue` wird je Engstelle eine Datei `<Gleis>_<Station>_E01.lue` geschrieben, dazu
 `engstellen_gesamt.lue` mit allen Engstellen des Laufs (Objekt-Nr. fortlaufend). Das Format (feste Spalten,
 CRLF, cp1252) wurde aus einer Beispieldatei abgeleitet (`lue.py`, Spaltenpositionen in `FELDER`):
@@ -130,7 +150,7 @@ JSON-Bericht, optional LAZ mit X=QG, Y=HG, Z=s. Dazu `zusammenfassung.json` für
 
 ## Tests / Demo
 ```
-pytest test_verebnen.py test_engstellen.py test_gui.py test_lue.py test_knoten.py
+pytest test_verebnen.py test_engstellen.py test_gui.py test_lue.py test_knoten.py test_kor.py
 python make_demo.py demo_daten && python verebnen.py demo_daten -o ausgabe --laz-out --denoise
 ```
 `make_demo.py` erzeugt synthetische Querschnitte aus der Beispiel-Meta, inklusive verstreuter Rauschpunkte über dem Gleis.

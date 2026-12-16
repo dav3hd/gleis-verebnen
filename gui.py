@@ -124,6 +124,10 @@ class Worker(QObject):
         if results:
             V.write_summary(results, self.opt.out_dir)
             V.write_lue_gesamt(results, self.opt.out_dir, self.opt.lue_vorlage)
+            try:
+                V.write_kor_gesamt(results, self.opt.out_dir, self.opt)
+            except Exception as exc:
+                V.log.error(".kor: %s", exc)
         self.done.emit(results)
 
 
@@ -404,8 +408,13 @@ class MainWindow(QMainWindow):
         f.addRow("Vereinfachung:", self.eng_simpl)
         f.addRow("Lücken schließen bis:", self.eng_gap)
         f.addRow("Mindestdichte (rel.):", self.eng_dichte)
+        self.o_kor = QCheckBox("engstellen.kor schreiben (Profil k: Gleispunkt k·1000, Punkte k·1000+i)")
+        self.o_kor_s = QCheckBox(".kor: Punkte an tatsächlicher Lage (sonst Profilebene s = 0)")
+        self.o_kor_nur = QCheckBox(".kor: nur Profile mit Engstelle")
+        for w_ in (self.o_kor, self.o_kor_s, self.o_kor_nur):
+            f.addRow(w_)
         self.lue_file = QLineEdit()
-        self.lue_file.setPlaceholderText("Vorlage-.lue (ohne: keine .lue-Ausgabe)")
+        self.lue_file.setPlaceholderText("optional: Vorlage-.lue (ohne: keine .lue)")
         b = QPushButton("…")
         b.setMaximumWidth(30)
         b.clicked.connect(self._choose_lue)
@@ -451,6 +460,8 @@ class MainWindow(QMainWindow):
         "eng_modus": ("eng_modus", "combo", "schnitt"), "eng_schnitt": ("eng_schnitt", "value", 0.25),
         "eng_dichte": ("eng_dichte", "value", 0.05), "lue_file": ("lue_file", "text", ""),
         "lue_art": ("lue_art", "text", ""),
+        "o_kor": ("o_kor", "check", True), "o_kor_s": ("o_kor_s", "check", False),
+        "o_kor_nur": ("o_kor_nur", "check", False),
     }
 
     def _load_settings(self) -> None:
@@ -584,6 +595,9 @@ class MainWindow(QMainWindow):
                                                 simplify=self.eng_simpl.value(), close_r=self.eng_gap.value(),
                                                 min_dichte_rel=self.eng_dichte.value())
             opt.eng_modus = self.eng_modus.currentData()
+            opt.kor = self.o_kor.isChecked()
+            opt.kor_s_behalten = self.o_kor_s.isChecked()
+            opt.kor_nur_engstellen = self.o_kor_nur.isChecked()
             opt.eng_schnitt = self.eng_schnitt.value()
             lf = self.lue_file.text().strip()
             if lf:
@@ -627,6 +641,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self._append_log(f"Auswertung von {len(jobs)} Sektion(en) nach {opt.out_dir}", logging.INFO)
 
+        self.run_opt = opt
         self.thread = QThread(self)
         self.worker = Worker(jobs, opt)
         self.worker.moveToThread(self.thread)
@@ -750,13 +765,22 @@ class MainWindow(QMainWindow):
             return
         self._append_log(f"{res.name}: Knoten von E{nr:02d} manuell bearbeitet und gespeichert", logging.INFO)
         vorlage = res.lue_vorlage
+        out = Path(res.report["outputs"]["json"]).parent
+        gleicher_ordner = [self.results[r] for r in sorted(self.results) if not self.results[r].error
+                           and Path(self.results[r].report["outputs"]["json"]).parent == out]
         if vorlage is not None:
-            done = [self.results[r] for r in sorted(self.results)
-                    if not self.results[r].error and self.results[r].lue_vorlage == vorlage]
-            out = Path(res.report["outputs"]["json"]).parent
+            done = [r for r in gleicher_ordner if r.lue_vorlage == vorlage]
             fn = V.write_lue_gesamt(done, out, vorlage)
             if fn:
                 self._append_log(f"Gesamt-.lue aktualisiert: {fn}", logging.INFO)
+        opt = getattr(self, "run_opt", None)
+        if opt is not None and opt.kor:
+            try:
+                fn = V.write_kor_gesamt(gleicher_ordner, out, opt)
+                if fn:
+                    self._append_log(f".kor aktualisiert: {fn}", logging.INFO)
+            except Exception as exc:
+                self._append_log(f".kor: {exc}", logging.ERROR)
         if self.table.currentRow() == row:
             self._show_selected()
 

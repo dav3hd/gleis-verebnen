@@ -150,6 +150,17 @@ def transform(frame: Frame, pts: np.ndarray, alpha: float) -> tuple[np.ndarray, 
     return qg, hg, s
 
 
+def to_world(c: np.ndarray, t: np.ndarray, n: np.ndarray, v: np.ndarray, alpha: float,
+             qg: np.ndarray, hg: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Umkehrung von transform: (QG, HG, s) -> Weltkoordinaten (N,3)."""
+    qg, hg, s = (np.atleast_1d(np.asarray(x, dtype=np.float64)) for x in (qg, hg, s))
+    ca, sa = math.cos(alpha), math.sin(alpha)
+    q = qg * ca - hg * sa
+    h = qg * sa + hg * ca
+    return (np.asarray(c, dtype=np.float64) + s[:, None] * np.asarray(t, dtype=np.float64)
+            + q[:, None] * np.asarray(n, dtype=np.float64) + h[:, None] * np.asarray(v, dtype=np.float64))
+
+
 @dataclass
 class AlphaResult:
     alpha: float
@@ -480,6 +491,9 @@ class Options:
     eng_schnitt: float = 0.25      # halbe Schnittbreite um die Station [m]
     lue_vorlage: Path | None = None  # Vorlage-.lue; ohne Vorlage keine .lue-Ausgabe
     lue_objektart: str | None = None
+    kor: bool = True                # engstellen.kor (Standardausgabe der Engstellen)
+    kor_s_behalten: bool = False    # Punkte an tatsächlicher Lage statt in der Profilebene (s = 0)
+    kor_nur_engstellen: bool = False  # Profile ohne Engstelle weglassen
 
 
 @dataclass
@@ -725,6 +739,21 @@ def write_summary(results: list[SectionResult], out_dir: Path) -> list[dict[str,
     return summary
 
 
+KOR_NAME = "engstellen.kor"
+
+
+def write_kor_gesamt(results: list[SectionResult], out_dir: Path, opt: Options) -> Path | None:
+    """Alle ausgewerteten Profile eines Laufs als .kor (Profil k -> Punktnummern k·1000 …)."""
+    reps = [r.report for r in results if not r.error and r.report.get("engstellen") is not None]
+    if not opt.kor or not reps:
+        return None
+    import kor as KOR
+    fn = out_dir / KOR_NAME
+    n = KOR.write_kor(fn, reps, opt.kor_nur_engstellen, opt.kor_s_behalten)
+    log.info(".kor mit %d Profil(en): %s", n, fn)
+    return fn
+
+
 def write_lue_gesamt(results: list[SectionResult], out_dir: Path, vorlage: Path | None) -> Path | None:
     """Alle Engstellen eines Laufs in einer .lue (Objekt-Nr. fortlaufend, wie im DB-Beispiel)."""
     objs = [o for r in results for o in r.lue_objekte]
@@ -777,6 +806,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="Streupunkte mit weniger Nachbarn als dieser Anteil des Medians ignorieren (Standard 0.05)")
     ap.add_argument("--lue-vorlage", type=Path, default=None,
                     help="Vorlage-.lue (DB-Format); damit wird je Engstelle eine .lue und eine Gesamt-.lue geschrieben")
+    ap.add_argument("--no-kor", action="store_true", help="keine engstellen.kor schreiben")
+    ap.add_argument("--kor-s-behalten", action="store_true",
+                    help=".kor: Punkte an ihrer tatsächlichen Lage statt in der Profilebene (s = 0)")
+    ap.add_argument("--kor-nur-engstellen", action="store_true", help=".kor: Profile ohne Engstelle weglassen")
     ap.add_argument("--lue-objektart", default=None, help="Objektart im .lue-Kopf (Standard: aus der Vorlage)")
     ap.add_argument("--eng-vereinfachung", type=float, default=0.03,
                     help="Generalisierung: max. Abweichung zur Objektseite [m] (Standard 0.03)")
@@ -801,6 +834,7 @@ def main(argv: list[str] | None = None) -> int:
             a.profil_halbbreite, a.profil_hmin, a.profil_hmax, a.profil_gleis_halbbreite, a.profil_hmin_gleis)
         opt.eng_modus, opt.eng_schnitt = a.eng_modus, a.eng_schnitt
         opt.lue_vorlage, opt.lue_objektart = a.lue_vorlage, a.lue_objektart
+        opt.kor, opt.kor_s_behalten, opt.kor_nur_engstellen = not a.no_kor, a.kor_s_behalten, a.kor_nur_engstellen
         opt.eng_params = E.EngstellenParams(profile=prof, cell=a.eng_zelle, simplify=a.eng_vereinfachung,
                                             min_dichte_rel=a.eng_dichte,
                                             close_r=a.eng_luecke)
@@ -818,6 +852,7 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = write_summary(results, opt.out_dir)
     write_lue_gesamt(results, opt.out_dir, opt.lue_vorlage)
+    write_kor_gesamt(results, opt.out_dir, opt)
     print(f"\n{'Querschnitt':<28}{'Punkte':>9}  {'α [rad]':>10}  {'Engst.':>6}  Status")
     for s in summary:
         status = "FEHLER: " + s["error"] if s["error"] else ("OK" if s["ok"] else "WARNUNG " + ",".join(s["failed_checks"]))

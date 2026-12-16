@@ -198,8 +198,8 @@ class KnotenEditor(QDialog):
         self.waehle_knoten(sel)
         hinweise = self.ks.pruefen()
         txt = (f"{len(self.ks.knoten)} Knoten, {len(self.ks.kanten)} Kanten · Seite {self.seite} · "
-               + ("schreibt CSV, Kanten-CSV, .lue und JSON" if self.mit_lue
-                  else "schreibt CSV, Kanten-CSV und JSON (keine LUE-Vorlage)"))
+               + ("Speichern schreibt CSV, Kanten-CSV, JSON, engstellen.kor und .lue" if self.mit_lue
+                  else "Speichern schreibt CSV, Kanten-CSV, JSON und engstellen.kor"))
         if self.geaendert:
             txt += " · <b>ungespeichert</b>"
         if hinweise:
