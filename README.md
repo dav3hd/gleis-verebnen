@@ -69,7 +69,7 @@ python verebnen.py <ordner | datei.meta | datei.laz ...> -o ausgabe \
     [--engstellen [--profil datei.txt | --profil-halbbreite 2.60 --profil-hmin 0.00 --profil-hmax 5.00
                    --profil-gleis-halbbreite 1.00 --profil-hmin-gleis 0.05]
                   [--eng-modus schnitt|huelle] [--eng-schnitt 0.25] [--eng-vereinfachung 0.03]
-                  [--eng-dichte 0.05] [--no-kor] [--kor-s-behalten] [--kor-nur-engstellen]
+                  [--eng-dichte 0.05] [--eng-vereinfachung-gleis 0.02] [--eng-alle-kanten] [--no-kor] [--kor-s-behalten] [--kor-nur-engstellen]
                   [--lue-vorlage vorlage.lue [--lue-objektart Bstg]]]
 ```
 Ein Ordner wird im Batch-Modus verarbeitet (alle Paare `<name>.meta` / `<name>.laz`).
@@ -116,15 +116,31 @@ Verfahren (`engstellen.py`):
 4. **Einseitige Generalisierung** (Douglas-Peucker): Zur Objektseite darf die Linie bis
    `--eng-vereinfachung` (3 cm) abweichen, zur Gleisseite höchstens 0,7 Rasterzellen. Die generalisierte
    Kante liegt also nie hinter der gemessenen, und die Engstelle wird nicht kleiner.
-5. Knoten auf den nächsten Messpunkt einrasten (mit seinem s), Ketten auf das Profil zuschneiden.
+   Zur Gleisseite gilt `--eng-vereinfachung-gleis` (Standard 0,7 Rasterzellen = 7 mm). Ein größerer Wert spart
+   viele Knoten, die Linie darf dann um diesen Betrag vor der gemessenen Kante liegen.
+5. **Nur sichtbare Kanten** (Standard): Es zählt nur freier Raum, der von der Gleisachse aus waagerecht ohne
+   Hindernis erreichbar ist (mit 3 cm Toleranz für raue Kanten). Rückseiten von Masten/Signalen, die noch im
+   Profil liegen, und Hohlräume in Gittermasten erzeugen so keine Knoten mehr. `--eng-alle-kanten` schaltet das ab.
+6. Knoten auf den nächsten Messpunkt einrasten (mit seinem s), Ketten auf das Profil zuschneiden.
    Am Profilrand wird ein Schnittpunkt-Knoten eingefügt.
-6. Ein Objekt, das vom Gleis aus vollständig verdeckt ist, wird trotzdem gemeldet. Seine Knoten sind dann
+7. Ein Objekt, das vom Gleis aus vollständig verdeckt ist, wird trotzdem gemeldet. Seine Knoten sind dann
    der Objektumriss (Hinweis im Bericht).
 
 Ausgaben je Objekt: `<Gleis>_<Station>_E01.csv` (Kette, Knoten, QG, HG, s, Station). Der Kopf enthält Seite,
 Einragtiefe, kleinsten Seitenabstand zur Gleisachse, niedrigsten Punkt und Bezugsprofil. Dazu kommen die Layer
 `ENGSTELLEN`/`PROFIL` in der DXF, die Darstellung im PNG und der Abschnitt `engstellen` im JSON-Bericht.
 Rauschpunkte aus `--denoise` werden nicht verwendet.
+
+**Knotenzahl einstellen** (gemessen an einem Gittermast und zwei Bahnsteigkanten):
+
+| Einstellung | Mast | Bahnsteig 1 / 2 | Abstand zu Handknoten (Bahnsteig) |
+|---|---|---|---|
+| Standard (Vereinfachung 3 cm, Gleisseite auto) | 19 + 3 | 11 / 5 | Median 12–13 mm |
+| Vereinfachung 5 cm, Gleisseite 2 cm | 10 + 3 | 7 / 3 | Median 12–22 mm |
+| ohne Sichtprüfung (alter Stand), Standard | 102 + 7 | 11 / 5 | |
+
+Für Signale und Masten (manuell ca. 10–15 Knoten) empfiehlt sich Vereinfachung 0,05 m und zur Gleisseite
+0,02 m. Rasterweite und Lückenschluss erst danach erhöhen, sie vergröbern auch die Lage der Kante.
 
 ### `.kor`-Ausgabe (Standard, `engstellen.kor`)
 Alle ausgewerteten Profile eines Laufs stehen in einer ASCII-Datei, eine Zeile je Punkt:

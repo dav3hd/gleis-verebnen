@@ -827,6 +827,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lue-objektart", default=None, help="Objektart im .lue-Kopf (Standard: aus der Vorlage)")
     ap.add_argument("--eng-vereinfachung", type=float, default=0.03,
                     help="Generalisierung: max. Abweichung zur Objektseite [m] (Standard 0.03)")
+    ap.add_argument("--eng-vereinfachung-gleis", type=float, default=None,
+                    help="Generalisierung: max. Abweichung zur Gleisseite [m] (Standard 0,7 x Rasterweite)")
+    ap.add_argument("--eng-alle-kanten", action="store_true",
+                    help="auch verdeckte Kanten (Rückseiten, Hohlräume) zeichnen; Standard: nur vom Gleis sichtbare")
     ap.add_argument("--eng-luecke", type=float, default=0.03,
                     help="Lücken bis zu diesem Radius schließen [m] (Standard 0.03)")
     ap.add_argument("--no-dxf", action="store_true")
@@ -851,6 +855,8 @@ def main(argv: list[str] | None = None) -> int:
         opt.kor, opt.kor_s_behalten, opt.kor_nur_engstellen = not a.no_kor, a.kor_s_behalten, a.kor_nur_engstellen
         opt.eng_params = E.EngstellenParams(profile=prof, cell=a.eng_zelle, simplify=a.eng_vereinfachung,
                                             min_dichte_rel=a.eng_dichte,
+                                            simplify_gleisseite=a.eng_vereinfachung_gleis,
+                                            nur_sichtbar=not a.eng_alle_kanten,
                                             close_r=a.eng_luecke)
     pairs = collect_pairs(a.inputs)
     if not pairs:

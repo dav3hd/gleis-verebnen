@@ -64,6 +64,8 @@ class EngstellenParams:
     snap_max: float = 0.03     # max. Einrastabstand Knoten -> Messpunkt [m]
     min_einragtiefe: float = 0.01   # Objekte, die weniger tief einragen, sind keine Engstelle [m]
     min_dichte_rel: float = 0.05    # Punkte mit weniger Nachbarn als dieser Anteil des Medians ignorieren
+    nur_sichtbar: bool = True       # nur von der Gleisachse aus (waagerecht) sichtbare Kanten
+    sicht_von_oben: bool = False    # zusätzlich von oben senkrecht sichtbare Kanten zulassen
     zuschneiden: bool = True   # Knotenketten auf das Bezugsprofil zuschneiden
 
 
@@ -259,6 +261,21 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
     col = int(np.clip((0.0 - q0) / c, 0, nx - 1))
     seed = next((fl[j, col] for j in range(ny) if fl[j, col]), 0)
     F = fl == seed if seed else np.zeros_like(occ_c)
+    if p.nur_sichtbar and seed:
+        # Schattenbereiche (Rückseiten, Hohlräume) gehören nicht zur Lichtraumkante: frei zählt nur, was von der
+        # Gleisachse aus waagerecht oder von oben senkrecht ohne Hindernis erreichbar ist.
+        vis = np.zeros_like(occ_c)
+        vis[:, col:] = np.cumsum(occ_c[:, col:], axis=1) == 0
+        vis[:, :col + 1] |= (np.cumsum(occ_c[:, :col + 1][:, ::-1], axis=1) == 0)[:, ::-1]
+        if p.sicht_von_oben:
+            vis |= (np.cumsum(occ_c[::-1], axis=0) == 0)[::-1]
+        # Toleranz für raue Kanten: freier Raum bis ~3 cm Weg (nur durch freie Zellen) hinter Sichtbarem zählt mit
+        k = max(2, int(round(0.03 / c)))
+        vis = ndimage.binary_dilation(F & vis, structure=np.ones((3, 3), bool), iterations=k, mask=F)
+        fv, _ = ndimage.label(F & vis)
+        sv_ = next((fv[j, col] for j in range(ny) if fv[j, col]), 0)
+        if sv_:
+            F = fv == sv_
 
     # nächstes Objekt je Zelle (für Zuordnung der Konturpunkte)
     dist_cells, (ni, nj) = ndimage.distance_transform_edt(lab == 0, return_indices=True)

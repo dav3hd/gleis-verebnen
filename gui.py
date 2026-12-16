@@ -399,8 +399,8 @@ class MainWindow(QMainWindow):
         f.addRow("Profil-Datei:", r)
         self.eng_cell = _dspin(0.01, 0.002, 0.2, 0.005, 3)
         self.eng_simpl = _dspin(0.03, 0.001, 0.5, 0.005, 3)
-        self.eng_simpl.setToolTip("Generalisierung: max. Abweichung zur Objektseite; zur Gleisseite nie mehr "
-                                  "als 0.7 Rasterzellen (Engstelle wird nicht kleiner)")
+        self.eng_simpl.setToolTip("Generalisierung: max. Abweichung zur Objektseite (hinter die gemessene Kante). "
+                                  "Größer = weniger Knoten; die Engstelle wird dadurch nicht kleiner.")
         self.eng_gap = _dspin(0.03, 0.0, 0.5, 0.01, 3)
         self.eng_dichte = _dspin(0.05, 0.0, 1.0, 0.01, 2, "")
         self.eng_dichte.setToolTip("Punkte mit weniger Nachbarn als dieser Anteil des Medians werden ignoriert")
@@ -414,6 +414,14 @@ class MainWindow(QMainWindow):
         f.addRow("Schnitt |s| ≤", self.eng_schnitt)
         f.addRow("Rasterweite:", self.eng_cell)
         f.addRow("Vereinfachung:", self.eng_simpl)
+        self.eng_simpl_g = _dspin(0.0, 0.0, 0.2, 0.005, 3)
+        self.eng_simpl_g.setSpecialValueText("auto (0,7 × Raster)")
+        self.eng_simpl_g.setToolTip("Generalisierung: max. Abweichung zur Gleisseite. Größer = weniger Knoten, die "
+                                    "Linie darf dann um diesen Betrag vor der gemessenen Kante liegen.")
+        f.addRow("  zur Gleisseite:", self.eng_simpl_g)
+        self.eng_sicht = QCheckBox("nur vom Gleis sichtbare Kanten (Rückseiten/Hohlräume ignorieren)")
+        self.eng_sicht.setChecked(True)
+        f.addRow(self.eng_sicht)
         f.addRow("Lücken schließen bis:", self.eng_gap)
         f.addRow("Mindestdichte (rel.):", self.eng_dichte)
         self.o_kor = QCheckBox("engstellen.kor schreiben (Profil k: Gleispunkt k·1000, Punkte k·1000+i)")
@@ -462,6 +470,7 @@ class MainWindow(QMainWindow):
         "eng": ("g_eng", "check", True), "pr_hw": ("pr_hw", "value", 2.60), "pr_hmin": ("pr_hmin", "value", 0.00),
         "pr_hmax": ("pr_hmax", "value", 5.00), "pr_file": ("pr_file", "text", ""),
         "eng_cell": ("eng_cell", "value", 0.01), "eng_simpl": ("eng_simpl", "value", 0.03),
+        "eng_simpl_g": ("eng_simpl_g", "value", 0.0), "eng_sicht": ("eng_sicht", "check", True),
         "eng_gap": ("eng_gap", "value", 0.03), "o_png": ("o_png", "check", True),
         "o_dxf": ("o_dxf", "check", False), "o_laz": ("o_laz", "check", False),
         "pr_ghw": ("pr_ghw", "value", 1.00), "pr_hmin_g": ("pr_hmin_g", "value", 0.05),
@@ -601,6 +610,8 @@ class MainWindow(QMainWindow):
                                                                  self.pr_hmin_g.value())
             opt.eng_params = E.EngstellenParams(profile=prof, cell=self.eng_cell.value(),
                                                 simplify=self.eng_simpl.value(), close_r=self.eng_gap.value(),
+                                                simplify_gleisseite=self.eng_simpl_g.value() or None,
+                                                nur_sichtbar=self.eng_sicht.isChecked(),
                                                 min_dichte_rel=self.eng_dichte.value())
             opt.eng_modus = self.eng_modus.currentData()
             opt.kor = self.o_kor.isChecked()
