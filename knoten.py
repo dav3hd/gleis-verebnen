@@ -49,35 +49,45 @@ class KnotenSatz:
             raise ValueError("Wert ist keine Zahl")
         self.knoten[i][spalte] = float(wert)
 
+    def nachfolger(self, i: int) -> int | None:
+        """Folgender Knoten von i entlang einer Kante: bevorzugt i+1, sonst der nächsthöhere verbundene
+        Nachbar; None, wenn i ein Kettenende ist (kein verbundener Nachbar mit höherer Nummer)."""
+        nb = sorted(b if a == i else a for a, b in self.kanten if i in (a, b))
+        hoeher = [j for j in nb if j > i]
+        if i + 1 in nb:
+            return i + 1
+        return hoeher[0] if hoeher else None
+
     def einfuegen_nach(self, i: int | None, punkt: tuple[float, float, float] | None = None,
                        verbinden: bool = True) -> int:
-        """Fügt einen Knoten hinter Index i ein und gibt seinen Index zurück.
+        """Fügt einen Knoten hinter Knoten i ein (Nummer i+1) und gibt seinen Index zurück.
 
-        Ohne `punkt`: Liegt eine Kante i–(i+1) vor, kommt der Knoten in deren Mitte und die Kante wird
-        geteilt, sonst 5 cm neben Knoten i. Mit `verbinden` wird der neue Knoten an i angeschlossen."""
+        Mit `verbinden` (Standard) wird er zwischen i und dessen folgenden Knoten (siehe `nachfolger`)
+        gesetzt: die Kante i–Folgeknoten wird durch i–neu und neu–Folgeknoten ersetzt. Ist i ein Kettenende,
+        wird der neue Knoten nur an i angeschlossen. Ohne `punkt` liegt er in der Mitte der geteilten Kante,
+        am Kettenende 5 cm neben i. Ohne `verbinden` bleibt er unverbunden."""
         n = len(self.knoten)
-        if i is None or n == 0:
+        if i is None or n == 0 or i >= n:
             i = n - 1
         neu = i + 1
-        teilen = punkt is None and i >= 0 and (i, i + 1) in self.kanten
+        folge = self.nachfolger(i) if (verbinden and i >= 0) else None
         if punkt is None:
-            if teilen:
-                a, b = np.array(self.knoten[i]), np.array(self.knoten[i + 1])
-                punkt = tuple((a + b) / 2)
+            if folge is not None:
+                punkt = tuple((np.array(self.knoten[i]) + np.array(self.knoten[folge])) / 2)
             elif i >= 0:
                 q, h, s = self.knoten[i]
                 punkt = (q + (0.05 if q >= 0 else -0.05), h, s)
             else:
                 punkt = (0.0, 0.0, 0.0)
+        if folge is not None:
+            self.kanten.remove(_norm(i, folge))
         # Indizes >= neu verschieben
         self.kanten = [(a + (a >= neu), b + (b >= neu)) for a, b in self.kanten]
         self.knoten.insert(neu, [float(punkt[0]), float(punkt[1]), float(punkt[2])])
-        if i >= 0:
-            if teilen:
-                self.kanten.remove((i, neu + 1))
-                self.kanten += [(i, neu), (neu, neu + 1)]
-            elif verbinden:
-                self.kanten.append((i, neu))
+        if i >= 0 and verbinden:
+            self.kanten.append((i, neu))
+            if folge is not None:
+                self.kanten.append((neu, folge + (folge >= neu)))
         self._aufraeumen()
         return neu
 

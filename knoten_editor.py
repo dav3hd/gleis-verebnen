@@ -4,7 +4,7 @@
 - Kantentabelle (Nr, Von, Bis): Knotennummern ändern.
 - Knoten einfügen / löschen, zwei markierte Knoten mit neuer Kante verbinden, Kanten löschen.
 - Grafik: Klick wählt den nächsten Knoten (Strg = hinzufügen), Ziehen verschiebt ihn,
-  Doppelklick setzt einen neuen Knoten (verbunden mit dem markierten).
+  Doppelklick setzt einen neuen Knoten nach dem markierten (zwischen ihm und dem folgenden).
 - Zeichenmodus „Punkte setzen“: jeder Klick setzt einen Knoten und verbindet ihn mit dem vorherigen;
   Klick auf einen vorhandenen Knoten verbindet dorthin; Rechtsklick beendet die Linie; optional Einrasten
   auf den nächsten Messpunkt.
@@ -102,7 +102,8 @@ class KnotenEditor(QDialog):
         ll.addWidget(self.t_kn, 3)
         r = QHBoxLayout()
         self.b_ins = QPushButton("Knoten einfügen")
-        self.b_ins.setToolTip("Hinter dem markierten Knoten; liegt dort eine Kante, wird sie in der Mitte geteilt")
+        self.b_ins.setToolTip("Zwischen dem markierten und dem folgenden Knoten (Mitte der Kante; die alte Kante wird "
+                              "ersetzt). Am Kettenende 5 cm daneben, an den markierten angeschlossen.")
         self.b_ins.clicked.connect(self.knoten_einfuegen)
         self.b_del = QPushButton("Knoten löschen")
         self.b_del.clicked.connect(self.knoten_loeschen)
@@ -519,7 +520,7 @@ class KnotenEditor(QDialog):
             (self.toolbar.pan if "pan" in str(self.toolbar.mode) else self.toolbar.zoom)()
         self.canvas.setCursor(Qt.CrossCursor if an else Qt.ArrowCursor)
         if an:
-            self.hilfe.setText("<b>Punkte setzen:</b> Klick = neuer Knoten, verbunden mit dem markierten · "
+            self.hilfe.setText("<b>Punkte setzen:</b> Klick = neuer Knoten nach dem markierten (zwischen ihm und dem folgenden) · "
                                "Klick auf vorhandenen Knoten = dorthin verbinden · Rechtsklick = Linie beenden · "
                                "Mausrad = Zoom · Esc = Modus beenden")
         else:

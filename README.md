@@ -32,7 +32,11 @@ python gui.py <ordner>   # Ordner direkt laden
     Von/Bis lassen sich in der Kantentabelle auch direkt ändern.
   - *Einrasten*: markierte Knoten auf den nächsten Messpunkt setzen.
   - Grafik: Klick wählt einen Knoten, Strg+Klick mehrere, Ziehen verschiebt. Doppelklick setzt einen neuen
-    Knoten, der an den markierten angeschlossen wird. Zoom und Verschieben über die Werkzeugleiste.
+    Knoten. Zoom und Verschieben über die Werkzeugleiste.
+  - **Einfügen nach dem markierten Knoten** (Knopf, Doppelklick, „Punkte setzen“): Der neue Knoten kommt
+    zwischen den markierten und den folgenden Knoten; die alte Kante wird durch zwei neue ersetzt. „Folgend“
+    ist der über eine Kante verbundene Nachbar (bevorzugt die nächste Nummer). Am Kettenende wird der neue
+    Knoten nur angehängt. Der Knopf setzt ihn in die Mitte der Kante, Klicks an die Klickstelle.
   - **„Punkte setzen“ (Zeichenmodus):** Jeder Klick in die Grafik setzt einen Knoten und verbindet ihn mit dem
     vorherigen. Eine gepunktete Vorschau-Linie zeigt die nächste Kante. Ein Klick auf einen vorhandenen
     Knoten verbindet dorthin bzw. setzt die Linie dort fort. Rechtsklick beendet die Linie, der nächste Klick

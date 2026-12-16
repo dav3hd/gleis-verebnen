@@ -456,3 +456,21 @@ def test_editor_schmales_objekt_fuellt_flaeche(app) -> None:
     assert box.width > 0.7 * flaeche.width                        # nicht mehr nur ein schmaler Streifen
     assert ed.ax.get_ylim()[0] <= 0.0 and ed.ax.get_ylim()[1] >= 4.5
     ed.close()
+
+
+def test_einfuegen_zwischen_markiertem_und_folgendem() -> None:
+    # Kette 0-1-2-3; Klickpunkt nach Knoten 1 -> zwischen 1 und 2, alte Kante 1-2 entfällt
+    ks = _kette(4)
+    neu = ks.einfuegen_nach(1, (9.0, 9.0, 0.0))
+    assert neu == 2 and ks.knoten[2][:2] == [9.0, 9.0]
+    assert ks.kanten == [(0, 1), (1, 2), (2, 3), (3, 4)]
+    # nicht fortlaufend nummeriert: Kette 0-3-1-2 (z. B. nach Einfügen per Strg+V)
+    ks = K.KnotenSatz([[0, 0, 0], [2, 0, 0], [3, 0, 0], [1, 0, 0]], [(0, 3), (1, 3), (1, 2)])
+    assert ks.nachfolger(0) == 3 and ks.nachfolger(3) is None and ks.nachfolger(1) == 2
+    neu = ks.einfuegen_nach(0)                        # Mitte zwischen 0 und seinem Folgeknoten (jetzt Nr. 4)
+    assert neu == 1 and ks.knoten[1][:2] == [0.5, 0.0]
+    assert (0, 3) not in ks.kanten and sorted(ks.kanten) == [(0, 1), (1, 4), (2, 3), (2, 4)]
+    # Kettenende: nur anschließen
+    ks = _kette(3)
+    neu = ks.einfuegen_nach(2, (5.0, 5.0, 0.0))
+    assert neu == 3 and ks.kanten == [(0, 1), (1, 2), (2, 3)]
