@@ -210,7 +210,7 @@ def test_editor_punkte_setzen(app, tmp_path: Path, monkeypatch) -> None:
     klick(2.5, 1.4)                                   # neue, freie Linie
     assert len(ed.ks.knoten) == 5 and all(4 not in k for k in ed.ks.kanten)
     ed.c_snap.setChecked(False)
-    klick(2.6, 1.4)
+    klick(2.9, 1.4)
     assert (4, 5) in ed.ks.kanten
     n = len(ed.ks.knoten)
     ed.rueckgaengig()
@@ -408,14 +408,51 @@ def test_editor_kopieren_einfuegen_zoom(app, tmp_path: Path, monkeypatch) -> Non
     a.ax.set_xlim(0, 4)
     a.ax.set_ylim(-1, 3)
     a.canvas.draw()
+    box0 = a.ax.get_window_extent()
+    spannen0 = (np.ptp(a.ax.get_xlim()), np.ptp(a.ax.get_ylim()))
     x, y = a.ax.transData.transform((1.0, 1.0))
     MouseEvent("scroll_event", a.canvas, x, y, button="up", step=1)._process()
-    x0, x1 = a.ax.get_xlim()
-    assert x1 - x0 == pytest.approx(4 / 1.25) and x0 == pytest.approx(1 - 1 / 1.25)
+    a.canvas.draw()
+    # Punkt unter dem Mauszeiger bleibt stehen, Ausschnitt um Faktor 1.25 kleiner, Achsenrahmen unverändert
+    assert a.ax.transData.inverted().transform((x, y)) == pytest.approx([1.0, 1.0], abs=1e-6)
+    assert np.ptp(a.ax.get_xlim()) == pytest.approx(spannen0[0] / 1.25, rel=1e-3)
+    assert np.ptp(a.ax.get_ylim()) == pytest.approx(spannen0[1] / 1.25, rel=1e-3)
+    box1 = a.ax.get_window_extent()
+    assert (box1.width, box1.height) == pytest.approx((box0.width, box0.height))
     MouseEvent("scroll_event", a.canvas, x, y, button="down", step=1)._process()
-    assert a.ax.get_xlim() == pytest.approx((0, 4))
+    a.canvas.draw()
+    assert np.ptp(a.ax.get_xlim()) == pytest.approx(spannen0[0], rel=1e-3)
+    xl = a.ax.get_xlim()
     a._draw()                                          # Neuzeichnen behält den Zoom
-    assert a.ax.get_xlim() == pytest.approx((0, 4))
+    a.canvas.draw()
+    assert a.ax.get_xlim() == pytest.approx(xl)
+    # gleicher Maßstab in QG und HG
+    bb = a.ax.get_window_extent()
+    assert np.ptp(a.ax.get_xlim()) / bb.width == pytest.approx(np.ptp(a.ax.get_ylim()) / bb.height, rel=1e-3)
     for e in (a, b):
         e.geaendert = False
         e.close()
+
+
+def test_editor_schmales_objekt_fuellt_flaeche(app) -> None:
+    """Schmales, hohes Objekt: der Achsenrahmen nutzt die ganze Grafikfläche (Ausschnitt wird erweitert)."""
+    from types import SimpleNamespace as NS
+
+    import knoten_editor
+    kn = [(2.3, 0.0), (2.3, 4.5), (2.35, 4.5)]
+    res = NS(report={"station_m": 1.0, "name": "Mast",
+                     "engstellen": {"profil": [[-2.6, 0], [2.6, 0], [2.6, 5], [-2.6, 5]],
+                                    "objekte": [{"nr": 1, "seite": "rechts",
+                                                 "knoten": [[{"QG": q, "HG": h, "s": 0.0} for q, h in kn]]}]}},
+             lue_objekte=[], eng_punkte=None, lue_vorlage=None)
+    ed = knoten_editor.KnotenEditor(res, 1)
+    ed.resize(980, 600)
+    ed.show()
+    app.processEvents()
+    ed._refresh(view=True)
+    ed.canvas.draw()
+    box = ed.ax.get_window_extent()
+    flaeche = ed.canvas.figure.bbox
+    assert box.width > 0.7 * flaeche.width                        # nicht mehr nur ein schmaler Streifen
+    assert ed.ax.get_ylim()[0] <= 0.0 and ed.ax.get_ylim()[1] >= 4.5
+    ed.close()

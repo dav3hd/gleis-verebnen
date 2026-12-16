@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import numpy as np
@@ -29,6 +30,15 @@ from PySide6.QtWidgets import (
 import knoten as K
 
 PICK_PX = 10          # Fangradius in Pixeln für Klick auf Knoten
+
+
+class _OhneAspektHinweis(logging.Filter):
+    """matplotlib meldet bei gleichem Maßstab + festen Grenzen, dass es eine Achse erweitert – gewollt."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "fulfill fixed data aspect" not in record.getMessage()
+
+
+logging.getLogger("matplotlib.axes._base").addFilter(_OhneAspektHinweis())
 ZOOM_FAKTOR = 1.25    # je Mausrad-Raste
 
 # Kanten der zuletzt im Editor kopierten Knoten (die Zwischenablage selbst enthält nur Text)
@@ -139,7 +149,7 @@ class KnotenEditor(QDialog):
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
-        self.fig = Figure(figsize=(5, 4), tight_layout=True)
+        self.fig = Figure(figsize=(5, 4))
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasQTAgg(self.fig)
         self.toolbar = NavigationToolbar2QT(self.canvas, right)
@@ -169,6 +179,8 @@ class KnotenEditor(QDialog):
         self.canvas.mpl_connect("motion_notify_event", self._motion)
         self.canvas.mpl_connect("button_release_event", self._release)
         self.canvas.mpl_connect("scroll_event", self._scroll)
+        self.canvas.mpl_connect("resize_event", self._raender)
+        self._raender()
         split.addWidget(right)
         split.setSizes([400, 580])
         lay.addWidget(split, 1)
@@ -281,18 +293,19 @@ class KnotenEditor(QDialog):
             for i, (q, h, _) in enumerate(kn):
                 ax.annotate(str(i + 1), (q, h), textcoords="offset points", xytext=(4, 4), fontsize=8, zorder=6)
         self._gummi = ax.plot([], [], ":", c="tab:green", lw=1.5, zorder=7)[0]
-        ax.set_aspect("equal", adjustable="box")
+        # gleicher Maßstab in QG und HG; der Achsenausschnitt wird erweitert, damit die Grafik die ganze
+        # Fläche füllt (auch bei schmalen, hohen Objekten)
+        ax.set_aspect("equal", adjustable="datalim")
         ax.grid(alpha=0.3)
         ax.set_xlabel("QG [m]", fontsize=9)
         ax.set_ylabel("HG [m]", fontsize=9)
         ax.tick_params(labelsize=8)
         if view and len(kn):
             m = 0.15
-            ax.set_xlim(kn[:, 0].min() - m, kn[:, 0].max() + m)
-            ax.set_ylim(kn[:, 1].min() - m, kn[:, 1].max() + m)
+            self._setze_ausschnitt(kn[:, 0].min() - m, kn[:, 0].max() + m, kn[:, 1].min() - m, kn[:, 1].max() + m)
         elif view and len(self.profil):                  # noch keine Knoten: ganzes Profil zeigen
-            ax.set_xlim(self.profil[:, 0].min() - 0.5, self.profil[:, 0].max() + 0.5)
-            ax.set_ylim(self.profil[:, 1].min() - 0.3, self.profil[:, 1].max() + 0.5)
+            self._setze_ausschnitt(self.profil[:, 0].min() - 0.5, self.profil[:, 0].max() + 0.5,
+                                   self.profil[:, 1].min() - 0.3, self.profil[:, 1].max() + 0.5)
         elif not view:
             ax.set_xlim(xl)
             ax.set_ylim(yl)
@@ -468,10 +481,38 @@ class KnotenEditor(QDialog):
         y0, y1 = self.ax.get_ylim()
         if self.toolbar._nav_stack() is None:
             self.toolbar.push_current()                      # Ausgangsansicht für „Zurück“/„Home“ merken
-        self.ax.set_xlim(ev.xdata - (ev.xdata - x0) * f, ev.xdata + (x1 - ev.xdata) * f)
-        self.ax.set_ylim(ev.ydata - (ev.ydata - y0) * f, ev.ydata + (y1 - ev.ydata) * f)
+        self._setze_ausschnitt(ev.xdata - (ev.xdata - x0) * f, ev.xdata + (x1 - ev.xdata) * f,
+                               ev.ydata - (ev.ydata - y0) * f, ev.ydata + (y1 - ev.ydata) * f,
+                               anker=(ev.xdata, ev.ydata))
         self.toolbar.push_current()
         self.canvas.draw_idle()
+
+    def _raender(self, ev: Any = None) -> None:
+        """Feste Ränder in Pixeln, damit sich der Achsenrahmen beim Zoomen nicht verschiebt."""
+        # Ränder in Punkt (wie die Schrift), damit sie auch bei Windows-Skalierung 125/150 % passen
+        w, h = self.fig.bbox.width, self.fig.bbox.height
+        pt = self.fig.dpi / 72.0
+        links, rechts, unten, oben = 50 * pt, 10 * pt, 36 * pt, 16 * pt
+        if w > links + rechts + 40 and h > unten + oben + 40:
+            self.fig.subplots_adjust(left=links / w, right=1 - rechts / w, bottom=unten / h, top=1 - oben / h)
+
+    def _setze_ausschnitt(self, x0: float, x1: float, y0: float, y1: float,
+                          anker: tuple[float, float] | None = None) -> None:
+        """Ausschnitt so setzen, dass er den Achsenrahmen bei gleichem Maßstab genau füllt; die zu kurze
+        Richtung wird um den Anker (Standard: Mitte) erweitert – der Punkt unter dem Mauszeiger bleibt stehen."""
+        bb = self.ax.get_window_extent()
+        ax_, ay_ = anker if anker is not None else ((x0 + x1) / 2, (y0 + y1) / 2)
+        if bb.width > 0 and bb.height > 0:
+            mx, my = (x1 - x0) / bb.width, (y1 - y0) / bb.height     # Meter je Pixel
+            m = max(mx, my)
+            if mx < m:
+                k = m / mx
+                x0, x1 = ax_ - (ax_ - x0) * k, ax_ + (x1 - ax_) * k
+            elif my < m:
+                k = m / my
+                y0, y1 = ay_ - (ay_ - y0) * k, ay_ + (y1 - ay_) * k
+        self.ax.set_xlim(x0, x1)
+        self.ax.set_ylim(y0, y1)
 
     def _setzen_umschalten(self, an: bool) -> None:
         if an and self.toolbar.mode:                     # Zoom/Pan der Werkzeugleiste ausschalten
