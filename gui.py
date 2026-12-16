@@ -424,6 +424,21 @@ class MainWindow(QMainWindow):
         f.addRow(self.eng_sicht)
         f.addRow("Lücken schließen bis:", self.eng_gap)
         f.addRow("Mindestdichte (rel.):", self.eng_dichte)
+        self.eng_ki = QLineEdit()
+        self.eng_ki.setPlaceholderText("optional: KI-Modell (.pt), leer = nur Regeln")
+        self.eng_ki.setToolTip("Mit ki.py trainiertes Modell: blendet vor der Kantenbildung Personen, Bewuchs usw. "
+                               "aus. Benötigt PyTorch; mit NVIDIA-Grafikkarte wird automatisch die GPU genutzt.")
+        b = QPushButton("…")
+        b.setMaximumWidth(30)
+        b.clicked.connect(self._choose_ki)
+        r = QHBoxLayout()
+        r.addWidget(self.eng_ki)
+        r.addWidget(b)
+        f.addRow("KI-Modell:", r)
+        self.eng_ki_schwelle = _dspin(0.5, 0.05, 0.95, 0.05, 2, "")
+        self.eng_ki_schwelle.setToolTip("Mindestwahrscheinlichkeit, ab der eine Zelle als Engstellen-Kante gilt. "
+                                        "Kleiner = vorsichtiger (weniger wird ausgeblendet)")
+        f.addRow("  KI-Schwelle:", self.eng_ki_schwelle)
         self.o_kor = QCheckBox("engstellen.kor schreiben (Profil k: Gleispunkt k·1000, Punkte k·1000+i)")
         self.o_kor_s = QCheckBox(".kor: Punkte an tatsächlicher Lage (sonst Profilebene s = 0)")
         self.o_kor_nur = QCheckBox(".kor: nur Profile mit Engstelle")
@@ -475,7 +490,8 @@ class MainWindow(QMainWindow):
         "o_dxf": ("o_dxf", "check", False), "o_laz": ("o_laz", "check", False),
         "pr_ghw": ("pr_ghw", "value", 1.00), "pr_hmin_g": ("pr_hmin_g", "value", 0.05),
         "eng_modus": ("eng_modus", "combo", "schnitt"), "eng_schnitt": ("eng_schnitt", "value", 0.25),
-        "eng_dichte": ("eng_dichte", "value", 0.05), "lue_file": ("lue_file", "text", ""),
+        "eng_dichte": ("eng_dichte", "value", 0.05), "eng_ki": ("eng_ki", "text", ""),
+        "eng_ki_schwelle": ("eng_ki_schwelle", "value", 0.5), "lue_file": ("lue_file", "text", ""),
         "lue_art": ("lue_art", "text", ""),
         "o_kor": ("o_kor", "check", True), "o_kor_s": ("o_kor_s", "check", False),
         "o_kor_nur": ("o_kor_nur", "check", False),
@@ -546,6 +562,11 @@ class MainWindow(QMainWindow):
         if f:
             self.pr_file.setText(f)
 
+    def _choose_ki(self) -> None:
+        f, _ = QFileDialog.getOpenFileName(self, "KI-Modell wählen", "", "PyTorch-Modell (*.pt);;Alle (*)")
+        if f:
+            self.eng_ki.setText(f)
+
     def _choose_lue(self) -> None:
         f, _ = QFileDialog.getOpenFileName(self, "LUE-Vorlage wählen", "", "LUE (*.lue);;Alle (*)")
         if f:
@@ -612,7 +633,11 @@ class MainWindow(QMainWindow):
                                                 simplify=self.eng_simpl.value(), close_r=self.eng_gap.value(),
                                                 simplify_gleisseite=self.eng_simpl_g.value() or None,
                                                 nur_sichtbar=self.eng_sicht.isChecked(),
-                                                min_dichte_rel=self.eng_dichte.value())
+                                                min_dichte_rel=self.eng_dichte.value(),
+                                                ki_modell=self.eng_ki.text().strip() or None,
+                                                ki_schwelle=self.eng_ki_schwelle.value())
+            if opt.eng_params.ki_modell and not Path(opt.eng_params.ki_modell).is_file():
+                raise ValueError(f"KI-Modell nicht gefunden: {opt.eng_params.ki_modell}")
             opt.eng_modus = self.eng_modus.currentData()
             opt.kor = self.o_kor.isChecked()
             opt.kor_s_behalten = self.o_kor_s.isChecked()

@@ -67,6 +67,9 @@ class EngstellenParams:
     nur_sichtbar: bool = True       # nur von der Gleisachse aus (waagerecht) sichtbare Kanten
     sicht_von_oben: bool = False    # zusätzlich von oben senkrecht sichtbare Kanten zulassen
     zuschneiden: bool = True   # Knotenketten auf das Bezugsprofil zuschneiden
+    ki_modell: str | None = None    # optional: trainiertes Modell (.pt), filtert die belegten Zellen vorab
+    ki_schwelle: float = 0.5        # Zellen mit Wahrscheinlichkeit >= Schwelle gelten als Engstellen-Kante
+    ki_band: float = 0.05           # behaltene Zellen: bis zu diesem Abstand [m] um die erkannten Kantenzellen
 
 
 @dataclass
@@ -204,15 +207,10 @@ def clip_to_polygon(chain: np.ndarray, svals: np.ndarray, poly: np.ndarray) -> l
     return [(np.array(pp), np.array(ss)) for pp, ss in parts if len(pp) >= 2]
 
 
-def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
-           s: np.ndarray | None = None) -> dict[str, Any]:
-    """Erkennt Engstellen. s (optional): Abstand der Punkte zur Profilebene, wird je Knoten übernommen.
-    Rückgabe: {'engstellen': [Engstelle], 'fenster': ..., 'objekte_gesamt': n, ...}"""
+def _raster_intern(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams, s: np.ndarray | None) -> dict[str, Any]:
+    """Fenster, Dichtefilter und Belegungsraster (gemeinsam für Erkennung und KI-Merkmale)."""
     from scipy import ndimage
-    from scipy.spatial import cKDTree
-    from skimage import measure
 
-    p = p or EngstellenParams()
     poly = np.asarray(p.profile, dtype=np.float64)
     q0 = min(poly[:, 0].min(), 0.0) - p.margin
     q1 = max(poly[:, 0].max(), 0.0) + p.margin
@@ -229,21 +227,64 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
         nb = grid_neighbor_counts(q, h, 0.02)
         dense = nb >= p.min_dichte_rel * float(np.median(nb))
         q, h, sv = q[dense], h[dense], sv[dense]
-    result: dict[str, Any] = {"fenster": {"QG": [q0, q1], "HG": [h0, h1]}, "profil": poly.tolist(),
-                              "punkte_fenster": int(w.sum()), "engstellen": [], "objekte_gesamt": 0}
+    d: dict[str, Any] = {"poly": poly, "q0": q0, "q1": q1, "h0": h0, "h1": h1, "n_fenster": int(w.sum()),
+                         "q": q, "h": h, "sv": sv, "raster": None}
     if q.size == 0:
-        return result
-
+        return d
     c = p.cell
     nx, ny = int(np.ceil((q1 - q0) / c)), int(np.ceil((h1 - h0) / c))
     ix = np.clip(((q - q0) / c).astype(np.int64), 0, nx - 1)
     iy = np.clip(((h - h0) / c).astype(np.int64), 0, ny - 1)
     cnt = np.zeros((ny, nx), np.int64)
     np.add.at(cnt, (iy, ix), 1)
+    s_sum = np.zeros((ny, nx))
+    s_sq = np.zeros((ny, nx))
+    np.add.at(s_sum, (iy, ix), sv)
+    np.add.at(s_sq, (iy, ix), sv * sv)
     occ = cnt >= p.min_pts
     r = max(1, int(round(p.close_r / c)))
     disk = np.hypot(*np.mgrid[-r:r + 1, -r:r + 1]) <= r
     occ_c = ndimage.binary_closing(np.pad(occ, r), disk)[r:-r, r:-r] | occ
+    from ki_merkmale import Raster
+    d.update(ix=ix, iy=iy, nx=nx, ny=ny, raster=Raster(q0, h0, c, cnt, occ_c, s_sum, s_sq))
+    return d
+
+
+def raster(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
+           s: np.ndarray | None = None):
+    """Belegungsraster wie in detect (ki_merkmale.Raster) oder None ohne Punkte im Fenster."""
+    return _raster_intern(qg, hg, p or EngstellenParams(), s)["raster"]
+
+
+def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
+           s: np.ndarray | None = None) -> dict[str, Any]:
+    """Erkennt Engstellen. s (optional): Abstand der Punkte zur Profilebene, wird je Knoten übernommen.
+    Rückgabe: {'engstellen': [Engstelle], 'fenster': ..., 'objekte_gesamt': n, ...}"""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+    from skimage import measure
+
+    p = p or EngstellenParams()
+    d = _raster_intern(qg, hg, p, s)
+    poly, q0, q1, h0, h1 = d["poly"], d["q0"], d["q1"], d["h0"], d["h1"]
+    q, h, sv = d["q"], d["h"], d["sv"]
+    result: dict[str, Any] = {"fenster": {"QG": [q0, q1], "HG": [h0, h1]}, "profil": poly.tolist(),
+                              "punkte_fenster": d["n_fenster"], "engstellen": [], "objekte_gesamt": 0}
+    if d["raster"] is None:
+        return result
+    c, nx, ny, ix, iy = p.cell, d["nx"], d["ny"], d["ix"], d["iy"]
+    occ_c = d["raster"].occ
+    if p.ki_modell:
+        # KI: nur belegte Zellen behalten, die das Modell als Engstellen-Kante einstuft (plus Band)
+        import ki_modell
+        prob = ki_modell.vorhersage(p.ki_modell, d["raster"], poly)
+        k = max(1, int(round(p.ki_band / c)))
+        behalten = ndimage.binary_dilation(prob >= p.ki_schwelle, structure=np.ones((3, 3), bool), iterations=k)
+        from ki_merkmale import wirkbereich
+        behalten |= ~wirkbereich(d["raster"], poly)        # außerhalb Profil + 10 cm filtert das Modell nicht
+        result["ki"] = {"modell": str(p.ki_modell), "zellen_belegt": int(occ_c.sum()),
+                        "zellen_behalten": int((occ_c & behalten).sum())}
+        occ_c = occ_c & behalten
 
     lab, nobj = ndimage.label(occ_c, structure=np.ones((3, 3)))
     pt_lab = lab[iy, ix]

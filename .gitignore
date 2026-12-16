@@ -4,3 +4,8 @@ __pycache__/
 .venv/
 ausgabe/
 demo_daten/
+
+# KI: Modelle und Trainingsdaten (enthalten Messdaten)
+*.pt
+*.npz
+training/

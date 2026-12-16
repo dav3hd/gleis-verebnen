@@ -781,7 +781,18 @@ def write_lue_gesamt(results: list[SectionResult], out_dir: Path, vorlage: Path 
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Gleisquerschnitt (LAZ + .meta) in QG/HG verebnen")
+    ap = parser()
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)-7s %(message)s")
+    for lib in ("matplotlib", "ezdxf"):
+        logging.getLogger(lib).setLevel(logging.WARNING)
+    opt = optionen(a)
+    return _main(a, opt)
+
+
+def parser(add_help: bool = True) -> argparse.ArgumentParser:
+    """Kommandozeile von verebnen.py (auch Basis für ki.py)."""
+    ap = argparse.ArgumentParser(description="Gleisquerschnitt (LAZ + .meta) in QG/HG verebnen", add_help=add_help)
     ap.add_argument("inputs", nargs="+", type=Path, help="Ordner, .meta- oder .laz-Dateien")
     ap.add_argument("-o", "--out", type=Path, default=Path("ausgabe"), help="Ausgabeordner")
     ap.add_argument("--half-width", type=float, default=None,
@@ -833,14 +844,17 @@ def main(argv: list[str] | None = None) -> int:
                     help="auch verdeckte Kanten (Rückseiten, Hohlräume) zeichnen; Standard: nur vom Gleis sichtbare")
     ap.add_argument("--eng-luecke", type=float, default=0.03,
                     help="Lücken bis zu diesem Radius schließen [m] (Standard 0.03)")
+    ap.add_argument("--eng-ki", type=Path, default=None, metavar="MODELL.pt",
+                    help="KI-Modell (aus ki.py train): filtert Personen, Bewuchs usw. vor der Kantenbildung")
+    ap.add_argument("--eng-ki-schwelle", type=float, default=0.5,
+                    help="KI: Mindestwahrscheinlichkeit einer Kantenzelle (Standard 0.5)")
     ap.add_argument("--no-dxf", action="store_true")
     ap.add_argument("--no-png", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
-    a = ap.parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)-7s %(message)s")
-    for lib in ("matplotlib", "ezdxf"):
-        logging.getLogger(lib).setLevel(logging.WARNING)
+    return ap
 
+
+def optionen(a: argparse.Namespace) -> Options:
     opt = Options(out_dir=a.out, half_width=a.half_width, alpha_source=a.alpha_source,
                   direction_source=a.direction_source, laz_out=a.laz_out,
                   write_dxf=not a.no_dxf, write_png=not a.no_png,
@@ -857,7 +871,13 @@ def main(argv: list[str] | None = None) -> int:
                                             min_dichte_rel=a.eng_dichte,
                                             simplify_gleisseite=a.eng_vereinfachung_gleis,
                                             nur_sichtbar=not a.eng_alle_kanten,
-                                            close_r=a.eng_luecke)
+                                            close_r=a.eng_luecke,
+                                            ki_modell=str(a.eng_ki) if a.eng_ki else None,
+                                            ki_schwelle=a.eng_ki_schwelle)
+    return opt
+
+
+def _main(a: argparse.Namespace, opt: Options) -> int:
     pairs = collect_pairs(a.inputs)
     if not pairs:
         log.error("Keine verarbeitbaren .meta/.laz-Paare gefunden")

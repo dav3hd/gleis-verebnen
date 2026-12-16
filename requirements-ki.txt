@@ -1,0 +1,4 @@
+# Zusätzlich für die KI-Erkennung (ki.py, --eng-ki). Mit NVIDIA-Grafikkarte die CUDA-Variante installieren,
+# siehe README, Abschnitt „KI-gestützte Erkennung“.
+-r requirements.txt
+torch>=2.2

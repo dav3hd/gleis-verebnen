@@ -193,6 +193,65 @@ Alle übrigen Felder (Bearbeiter, Firma, Codes, Objektart usw.) werden unveränd
 jeweiligen Satzart der Vorlage übernommen. `--lue-objektart` überschreibt die Objektart. Bei überspannenden
 Objekten wird Seite `R` geschrieben (Hinweis im Protokoll).
 
+## KI-gestützte Erkennung (Branch `feature/ki`, experimentell)
+
+Ein kleines neuronales Netz (U-Net, ca. 0,5 Mio. Parameter) entscheidet je belegter Rasterzelle, ob sie zur
+gleiszugewandten Kante einer Engstelle gehört. Alles andere wird vor der Kantenbildung ausgeblendet, z. B.
+Personen vor der Bahnsteigkante, Bewuchs, Rauschen oder Mast-Innenräume. Kontur, Vereinfachung, Einrasten
+und Knoten laufen danach unverändert wie bei der Regel-Erkennung; die Parameter „Vereinfachung“ und
+„zur Gleisseite“ steuern weiterhin die Knotenzahl.
+
+- **Wirkbereich:** Das Modell filtert nur im Bezugsprofil plus 10 cm, weil die manuellen Referenzen am Profil
+  enden. Außerhalb bleibt alles wie bei den Regeln.
+- **Ohne Modell** (Standard) ändert sich nichts.
+
+### Installation
+
+```bash
+# mit NVIDIA-Grafikkarte (CUDA 12.4; passende Variante siehe pytorch.org):
+pip install torch --index-url https://download.pytorch.org/whl/cu124
+# ohne Grafikkarte:
+pip install -r requirements-ki.txt
+python -c "import torch; print(torch.cuda.is_available())"   # True = GPU wird genutzt
+```
+
+### Ablauf
+
+1. **Referenzen:** manuell erfasste Engstellen als `.lue` (Zuordnung zur Sektion über die km der Knoten)
+   und/oder JSON-Berichte aus `verebnen.py`, deren Engstellen im Knoten-Editor bearbeitet wurden.
+2. **Trainingsdaten exportieren:** je Sektion eine `.npz` (Merkmale + Zielmaske). Die Engstellen-Parameter
+   (Profil, `--eng-zelle`, `--eng-schnitt`, `--denoise` …) wie bei der späteren Auswertung angeben.
+   ```bash
+   python ki.py export messdaten/ --ziel training/ --lue manuell1.lue manuell2.lue --berichte auswertung/
+   ```
+   Positiv sind belegte Zellen bis `--band` (Standard 4 cm) von einer Referenz-Kante.
+   `--ohne-referenz-negativ` nimmt Sektionen ohne Referenz als „keine Engstelle“ mit, aber nur, wenn diese
+   wirklich vollständig geprüft sind.
+3. **Trainieren** (GPU automatisch, sonst CPU):
+   ```bash
+   python ki.py train training/ --modell engstellen_ki.pt --epochen 60
+   ```
+   15 % der Sektionen dienen zur Validierung; gespeichert wird das Modell mit dem besten F1-Wert.
+   Der Verlauf steht in `engstellen_ki.json`. Mit `--basis 32` wird das Netz größer.
+4. **Bewerten:** Regeln und KI gegen die Referenzen.
+   ```bash
+   python ki.py bewerten messdaten/ --modell engstellen_ki.pt --lue manuell1.lue --csv bewertung.csv
+   ```
+   Spalten: Knotenzahl, Abstand Referenz→Auto (Median/Max in mm, wird etwas übersehen?), Auto→Referenz
+   (Median/Max) und `auto_fern_anteil` (Anteil der automatischen Linie > 5 cm von jeder Referenz =
+   Fehlalarme). Für eine ehrliche Bewertung Sektionen verwenden, die nicht im Training waren.
+5. **Anwenden:** `python verebnen.py messdaten/ --engstellen --eng-ki engstellen_ki.pt
+   [--eng-ki-schwelle 0.5]` oder in der GUI unter Engstellen → „KI-Modell“. Kleinere Schwelle = vorsichtiger.
+   Der Bericht enthält unter `engstellen.ki` die Zahl der belegten und behaltenen Zellen.
+
+**Datenmenge:** Für ein brauchbares Modell grob 100–300 Sektionen mit Referenz, gemischt aus Bahnsteigen,
+Masten, Signalen und Fällen mit Störungen (Personen, Bewuchs). Das Modell gilt nur für die Rasterweite, mit
+der es trainiert wurde. `.pt`, `.npz` und `training/` sind in `.gitignore`, weil sie aus Messdaten entstehen.
+
+**Dateien:** `ki_merkmale.py` (Rastermerkmale, Zielmasken, Referenzen; ohne PyTorch), `ki_modell.py`
+(U-Net, Training, Vorhersage), `ki.py` (Kommandozeile), `test_ki.py` (synthetischer Bahnsteig mit Person:
+Regeln finden 2 Engstellen, das trainierte Modell nur den Bahnsteig).
+
 ## Kontrollen
 Schienenpunkte QG ≈ ∓Gauge/2, HG ≈ 0 (1 mm); |R−L| ≈ Gauge; t·(R−L) ≈ 0; Azimut aus t ≈ `AzimuthAngle_rad`;
 CRS aus dem LAZ-Header; Abbruch, wenn TrackCenter außerhalb der Bounding Box liegt (falsches Koordinatensystem).
@@ -203,7 +262,7 @@ JSON-Bericht, optional LAZ mit X=QG, Y=HG, Z=s. Dazu `zusammenfassung.json` für
 
 ## Tests / Demo
 ```
-pytest test_verebnen.py test_engstellen.py test_gui.py test_lue.py test_knoten.py test_kor.py
+pytest test_verebnen.py test_engstellen.py test_gui.py test_lue.py test_knoten.py test_kor.py test_ki.py   # test_ki.py wird ohne PyTorch übersprungen
 python make_demo.py demo_daten && python verebnen.py demo_daten -o ausgabe --laz-out --denoise
 ```
 `make_demo.py` erzeugt synthetische Querschnitte aus der Beispiel-Meta, inklusive verstreuter Rauschpunkte über dem Gleis.
