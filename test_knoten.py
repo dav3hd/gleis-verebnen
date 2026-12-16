@@ -167,3 +167,56 @@ def test_editor_end_to_end(app, tmp_path: Path, monkeypatch) -> None:
     assert len(ed2.ks.knoten) == n0 + 1
     ed2.close()
     w.close()
+
+
+def test_editor_punkte_setzen(app, tmp_path: Path, monkeypatch) -> None:
+    """Zeichenmodus: Klicks in die Grafik setzen verbundene Knoten, Klick auf Knoten verbindet."""
+    from types import SimpleNamespace as NS
+
+    from matplotlib.backend_bases import MouseEvent
+
+    import knoten_editor
+    punkte = np.array([[2.0, 1.0], [2.0, 1.5]])
+    res = NS(report={"station_m": 100.0, "name": "Test",
+                     "engstellen": {"profil": [[-2.6, 0], [2.6, 0], [2.6, 5], [-2.6, 5]],
+                                    "objekte": [{"nr": 1, "seite": "rechts",
+                                                 "knoten": [[{"QG": 1.6, "HG": 0.0, "s": 0.0},
+                                                             {"QG": 1.6, "HG": 0.3, "s": 0.0}]]}]}},
+             lue_objekte=[], eng_punkte=punkte, lue_vorlage=None)
+    ed = knoten_editor.KnotenEditor(res, 1)
+    ed.resize(900, 600)
+    ed.show()
+    app.processEvents()
+    ed.ax.set_xlim(1.0, 3.0)
+    ed.ax.set_ylim(-0.5, 2.0)
+    ed.canvas.draw()
+
+    def klick(q: float, h: float, button: int = 1) -> None:
+        x, y = ed.ax.transData.transform((q, h))
+        MouseEvent("button_press_event", ed.canvas, x, y, button=button)._process()
+        MouseEvent("button_release_event", ed.canvas, x, y, button=button)._process()
+
+    ed.b_setzen.setChecked(True)
+    ed.waehle_knoten([1])
+    klick(2.2, 0.31)                                  # frei -> neuer Knoten 3, verbunden mit 2
+    assert len(ed.ks.knoten) == 3 and ed.ks.knoten[2][:2] == pytest.approx([2.2, 0.31], abs=2e-3)
+    assert (1, 2) in ed.ks.kanten and ed.ausgewaehlte_knoten() == [2]
+    klick(2.003, 1.002)                               # nahe Messpunkt -> eingerastet
+    assert ed.ks.knoten[3][:2] == [2.0, 1.0] and (2, 3) in ed.ks.kanten
+    klick(1.6, 0.0)                                   # vorhandener Knoten 1 -> nur verbinden
+    assert len(ed.ks.knoten) == 4 and (0, 3) in ed.ks.kanten
+    klick(2.5, 2.0 - 0.6, button=3)                   # Rechtsklick: Linie beenden
+    assert ed.ausgewaehlte_knoten() == []
+    klick(2.5, 1.4)                                   # neue, freie Linie
+    assert len(ed.ks.knoten) == 5 and all(4 not in k for k in ed.ks.kanten)
+    ed.c_snap.setChecked(False)
+    klick(2.6, 1.4)
+    assert (4, 5) in ed.ks.kanten
+    n = len(ed.ks.knoten)
+    ed.rueckgaengig()
+    assert len(ed.ks.knoten) == n - 1
+    ed.b_setzen.setChecked(False)
+    klick(2.9, 0.0)                                   # außerhalb des Modus: einfacher Klick setzt nichts
+    assert len(ed.ks.knoten) == n - 1
+    ed.geaendert = False
+    ed.close()

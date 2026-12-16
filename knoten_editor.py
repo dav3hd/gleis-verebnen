@@ -5,6 +5,9 @@
 - Knoten einfügen / löschen, zwei markierte Knoten mit neuer Kante verbinden, Kanten löschen.
 - Grafik: Klick wählt den nächsten Knoten (Strg = hinzufügen), Ziehen verschiebt ihn,
   Doppelklick setzt einen neuen Knoten (verbunden mit dem markierten).
+- Zeichenmodus „Punkte setzen“: jeder Klick setzt einen Knoten und verbindet ihn mit dem vorherigen;
+  Klick auf einen vorhandenen Knoten verbindet dorthin; Rechtsklick beendet die Linie; optional Einrasten
+  auf den nächsten Messpunkt.
 - Rückgängig (Strg+Z), Zurücksetzen, Speichern (CSV, Kanten-CSV, .lue, JSON).
 """
 from __future__ import annotations
@@ -119,9 +122,27 @@ class KnotenEditor(QDialog):
         self.canvas = FigureCanvasQTAgg(self.fig)
         self.toolbar = NavigationToolbar2QT(self.canvas, right)
         rl.addWidget(self.toolbar)
+        zr = QHBoxLayout()
+        self.b_setzen = QPushButton("Punkte setzen")
+        self.b_setzen.setCheckable(True)
+        self.b_setzen.setToolTip("Zeichenmodus: jeder Klick in die Grafik setzt einen Knoten und verbindet ihn mit "
+                                 "dem vorherigen (bzw. dem markierten). Klick auf einen vorhandenen Knoten verbindet "
+                                 "dorthin. Rechtsklick: Linie beenden. Esc: Modus beenden.")
+        self.b_setzen.toggled.connect(self._setzen_umschalten)
+        self.c_snap = QCheckBox("an Messpunkt einrasten")
+        self.c_snap.setChecked(self.punkte is not None and len(self.punkte) > 0)
+        self.c_snap.setEnabled(self.punkte is not None and len(self.punkte) > 0)
+        zr.addWidget(self.b_setzen)
+        zr.addWidget(self.c_snap)
+        zr.addStretch(1)
+        rl.addLayout(zr)
         rl.addWidget(self.canvas, 1)
-        rl.addWidget(QLabel("Klick: Knoten wählen (Strg: mehrere) · Ziehen: verschieben · "
-                            "Doppelklick: neuer Knoten (an markierten angeschlossen)"))
+        self.hilfe = QLabel()
+        self.hilfe.setWordWrap(True)
+        rl.addWidget(self.hilfe)
+        self._gummi = None
+        self._tree = None
+        self._setzen_umschalten(False)
         self.canvas.mpl_connect("button_press_event", self._press)
         self.canvas.mpl_connect("motion_notify_event", self._motion)
         self.canvas.mpl_connect("button_release_event", self._release)
@@ -149,6 +170,7 @@ class KnotenEditor(QDialog):
         bar.addWidget(b_close)
         lay.addLayout(bar)
         QShortcut(QKeySequence.Undo, self, activated=self.rueckgaengig)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=lambda: self.b_setzen.setChecked(False))
         QShortcut(QKeySequence.Delete, self.t_kn, activated=self.knoten_loeschen)
         QShortcut(QKeySequence.Delete, self.t_ka, activated=self.kanten_loeschen)
 
@@ -229,6 +251,7 @@ class KnotenEditor(QDialog):
                 ax.plot(kn[sel, 0], kn[sel, 1], "o", mfc="none", mec="tab:orange", ms=11, mew=2, zorder=5)
             for i, (q, h, _) in enumerate(kn):
                 ax.annotate(str(i + 1), (q, h), textcoords="offset points", xytext=(4, 4), fontsize=8, zorder=6)
+        self._gummi = ax.plot([], [], ":", c="tab:green", lw=1.5, zorder=7)[0]
         ax.set_aspect("equal", adjustable="box")
         ax.grid(alpha=0.3)
         ax.set_xlabel("QG [m]", fontsize=9)
@@ -364,14 +387,70 @@ class KnotenEditor(QDialog):
         i = int(np.argmin(d))
         return i if d[i] <= PICK_PX else None
 
+    def _setzen_umschalten(self, an: bool) -> None:
+        if an and self.toolbar.mode:                     # Zoom/Pan der Werkzeugleiste ausschalten
+            (self.toolbar.pan if "pan" in str(self.toolbar.mode) else self.toolbar.zoom)()
+        self.canvas.setCursor(Qt.CrossCursor if an else Qt.ArrowCursor)
+        if an:
+            self.hilfe.setText("<b>Punkte setzen:</b> Klick = neuer Knoten, verbunden mit dem markierten · "
+                               "Klick auf vorhandenen Knoten = dorthin verbinden · Rechtsklick = Linie beenden · "
+                               "Esc = Modus beenden")
+        else:
+            self.hilfe.setText("Klick: Knoten wählen (Strg: mehrere) · Ziehen: verschieben · "
+                               "Doppelklick: neuer Knoten · „Punkte setzen“: mehrere Punkte nacheinander klicken")
+        if self._gummi is not None:
+            self._gummi.set_data([], [])
+            self.canvas.draw_idle()
+
+    def _klickpunkt(self, ev: Any) -> tuple[float, float]:
+        """Klickposition, optional auf den nächsten Messpunkt eingerastet (Fangradius in Pixeln)."""
+        x, y = float(ev.xdata), float(ev.ydata)
+        if self.c_snap.isChecked() and self.punkte is not None and len(self.punkte):
+            if self._tree is None:
+                from scipy.spatial import cKDTree
+                self._tree = cKDTree(self.punkte)
+            _, j = self._tree.query((x, y))
+            px = self.ax.transData.transform(self.punkte[j])
+            if np.hypot(px[0] - ev.x, px[1] - ev.y) <= 1.5 * PICK_PX:
+                x, y = map(float, self.punkte[j])
+        return round(x, 4), round(y, 4)
+
+    def punkt_setzen(self, ev: Any) -> None:
+        """Zeichenmodus: Knoten an der Klickstelle setzen bzw. an vorhandenen Knoten anschließen."""
+        sel = self.ausgewaehlte_knoten()
+        vorher = sel[-1] if len(sel) == 1 else None
+        i = self._naechster(ev)
+        if i is not None:                                # vorhandener Knoten: verbinden bzw. Linie dort beginnen
+            if vorher is not None and vorher != i:
+                old = self.ks.kopie()
+                if self.ks.verbinden(vorher, i):
+                    self.undo.append(old)
+                    self.geaendert = True
+            self._refresh(auswahl=[i])
+            return
+        x, y = self._klickpunkt(ev)
+        self._merken()
+        neu = self.ks.einfuegen_nach(vorher, (x, y, 0.0), verbinden=vorher is not None)
+        self._refresh(auswahl=[neu])
+
     def _press(self, ev: Any) -> None:
-        if ev.inaxes is not self.ax or self.toolbar.mode or ev.button != 1:
+        if ev.inaxes is not self.ax or self.toolbar.mode:
+            return
+        if self.b_setzen.isChecked():
+            if ev.button == 3:                           # Rechtsklick: Linie beenden
+                self.waehle_knoten([])
+                self._gummi.set_data([], [])
+                self.canvas.draw_idle()
+            elif ev.button == 1 and not ev.dblclick:
+                self.punkt_setzen(ev)
+            return
+        if ev.button != 1:
             return
         if ev.dblclick:
             sel = self.ausgewaehlte_knoten()
             self._merken()
-            neu = self.ks.einfuegen_nach(sel[-1] if len(sel) == 1 else None,
-                                         (ev.xdata, ev.ydata, self.ks.knoten[sel[-1]][2] if sel else 0.0),
+            x, y = self._klickpunkt(ev)
+            neu = self.ks.einfuegen_nach(sel[-1] if len(sel) == 1 else None, (x, y, 0.0),
                                          verbinden=len(sel) == 1)
             self._refresh(auswahl=[neu])
             return
@@ -389,6 +468,15 @@ class KnotenEditor(QDialog):
         self._drag_moved = False
 
     def _motion(self, ev: Any) -> None:
+        if self.b_setzen.isChecked() and self._gummi is not None:   # Vorschau-Linie zum Mauszeiger
+            sel = self.ausgewaehlte_knoten()
+            if len(sel) == 1 and ev.inaxes is self.ax and ev.xdata is not None:
+                q, h = self.ks.knoten[sel[0]][:2]
+                self._gummi.set_data([q, ev.xdata], [h, ev.ydata])
+            else:
+                self._gummi.set_data([], [])
+            self.canvas.draw_idle()
+            return
         if self._drag is None or ev.inaxes is not self.ax or ev.xdata is None:
             return
         self.ks.knoten[self._drag][0] = round(float(ev.xdata), 4)

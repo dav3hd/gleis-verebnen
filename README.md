@@ -33,6 +33,11 @@ python gui.py <ordner>   # Ordner direkt laden
   - *Einrasten*: markierte Knoten auf den nächsten Messpunkt setzen.
   - Grafik: Klick wählt einen Knoten, Strg+Klick mehrere, Ziehen verschiebt. Doppelklick setzt einen neuen
     Knoten, der an den markierten angeschlossen wird. Zoom und Verschieben über die Werkzeugleiste.
+  - **„Punkte setzen“ (Zeichenmodus):** Jeder Klick in die Grafik setzt einen Knoten und verbindet ihn mit dem
+    vorherigen. Eine gepunktete Vorschau-Linie zeigt die nächste Kante. Ein Klick auf einen vorhandenen
+    Knoten verbindet dorthin bzw. setzt die Linie dort fort. Rechtsklick beendet die Linie, der nächste Klick
+    beginnt eine neue. Esc beendet den Modus. Mit „an Messpunkt einrasten“ springt ein Klick bis 15 Pixel
+    neben einem Messpunkt auf diesen. Neue Knoten liegen in der Profilebene (s = 0).
   - Rückgängig (Strg+Z), Zurücksetzen.
   - *Speichern* überschreibt `_E01.csv`, `_E01.lue` und `engstellen_gesamt.lue` und schreibt
     `_E01_kanten.csv` (Kante, Von, Bis). Im JSON-Bericht stehen `knoten_bearbeitet`/`kanten_bearbeitet`;
