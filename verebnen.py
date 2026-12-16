@@ -766,10 +766,15 @@ def write_kor_gesamt(results: list[SectionResult], out_dir: Path, opt: Options) 
 def write_lue_gesamt(results: list[SectionResult], out_dir: Path, vorlage: Path | None) -> Path | None:
     """Alle Engstellen eines Laufs in einer .lue (Objekt-Nr. fortlaufend, wie im DB-Beispiel)."""
     objs = [o for r in results for o in r.lue_objekte]
-    if vorlage is None or not objs:
+    fn = out_dir / "engstellen_gesamt.lue"
+    if vorlage is None:
+        return None
+    if not objs:
+        if fn.exists():                       # keine Engstelle (mehr): veraltete Gesamtdatei entfernen
+            fn.unlink()
+            log.info("Keine Engstellen – %s entfernt", fn)
         return None
     import lue as LUE
-    fn = out_dir / "engstellen_gesamt.lue"
     LUE.write_lue(fn, objs, LUE.LueVorlage.from_file(vorlage))
     log.info("Gesamt-.lue mit %d Engstelle(n): %s", len(objs), fn)
     return fn

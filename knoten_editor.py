@@ -35,6 +35,7 @@ def _zahl(text: str) -> float:
 
 class KnotenEditor(QDialog):
     gespeichert = Signal(int, int)        # (Tabellenzeile der Sektion, Engstellen-Nr.)
+    geschlossen = Signal(int, int)
 
     def __init__(self, res: Any, nr: int, row: int = -1, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -43,6 +44,7 @@ class KnotenEditor(QDialog):
         self.station = float(rep["station_m"])
         obj = next(o for o in rep["engstellen"]["objekte"] if o["nr"] == nr)
         self.seite = obj["seite"]
+        self.neu = bool(obj.get("neu")) and "bearbeitet" not in obj
         lo = next((x for x in res.lue_objekte if getattr(x, "nr", None) == nr), None)
         self.ks = (K.KnotenSatz.aus_lue_objekt(lo, self.station) if lo is not None and "knoten_bearbeitet" not in obj
                    else K.KnotenSatz.aus_report_objekt(obj))
@@ -60,6 +62,9 @@ class KnotenEditor(QDialog):
         self.resize(980, 600)
         self._build()
         self._refresh(view=True)
+        if self.neu:
+            self.setWindowTitle(f"Neue Engstelle E{nr:02d} – {rep['name']}")
+            self.b_setzen.setChecked(True)
 
     # ------------------------------------------------------------------ UI
     def _build(self) -> None:
@@ -219,7 +224,11 @@ class KnotenEditor(QDialog):
         self._refreshing = False
         self.waehle_knoten(sel)
         hinweise = self.ks.pruefen()
-        txt = (f"{len(self.ks.knoten)} Knoten, {len(self.ks.kanten)} Kanten · Seite {self.seite} · "
+        seite = self.seite
+        if self.ks.knoten:
+            q = np.array(self.ks.knoten)[:, 0]
+            seite = "rechts" if q.min() >= 0 else "links" if q.max() <= 0 else "überspannend"
+        txt = (f"{len(self.ks.knoten)} Knoten, {len(self.ks.kanten)} Kanten · Seite {seite} · "
                + ("Speichern schreibt CSV, Kanten-CSV, JSON, engstellen.kor und .lue" if self.mit_lue
                   else "Speichern schreibt CSV, Kanten-CSV, JSON und engstellen.kor"))
         if self.geaendert:
@@ -261,6 +270,9 @@ class KnotenEditor(QDialog):
             m = 0.15
             ax.set_xlim(kn[:, 0].min() - m, kn[:, 0].max() + m)
             ax.set_ylim(kn[:, 1].min() - m, kn[:, 1].max() + m)
+        elif view and len(self.profil):                  # noch keine Knoten: ganzes Profil zeigen
+            ax.set_xlim(self.profil[:, 0].min() - 0.5, self.profil[:, 0].max() + 0.5)
+            ax.set_ylim(self.profil[:, 1].min() - 0.3, self.profil[:, 1].max() + 0.5)
         elif not view:
             ax.set_xlim(xl)
             ax.set_ylim(yl)
@@ -362,9 +374,15 @@ class KnotenEditor(QDialog):
             QMessageBox.warning(self, self.windowTitle(), f"Speichern nicht möglich:\n{exc}")
             return False
         self.geaendert = False
+        self.neu = False
         self.original = self.ks.kopie()
+        obj = next(o for o in self.res.report["engstellen"]["objekte"] if o["nr"] == self.nr)
+        self.seite = obj["seite"]
         self._refresh()
         self.info.setText(self.info.text() + "<br>gespeichert: " + ", ".join(f.name for f in files))
+        if not obj.get("ragt_ein", True):
+            self.info.setText(self.info.text() + '<br><span style="color:#b3261e">Hinweis: kein Teil der '
+                              "Zeichnung liegt im Bezugsprofil</span>")
         self.gespeichert.emit(self.row, self.nr)
         return True
 
@@ -376,6 +394,7 @@ class KnotenEditor(QDialog):
                 ev.ignore()
                 return
         super().closeEvent(ev)
+        self.geschlossen.emit(self.row, self.nr)
 
     # ------------------------------------------------------------------ Maus
     def _naechster(self, ev: Any) -> int | None:

@@ -173,6 +173,125 @@ def _norm(a: int, b: int) -> tuple[int, int]:
     return (a, b) if a <= b else (b, a)
 
 
+# ---------------------------------------------------------------------- Kennwerte
+def kennwerte(ks: KnotenSatz, profil: np.ndarray) -> dict[str, Any]:
+    """Seite, Einragtiefe, kleinster Seitenabstand und niedrigster Punkt aus Knoten und Kanten
+    (Kanten im 1-cm-Abstand abgetastet). Für manuell erfasste oder bearbeitete Engstellen."""
+    from engstellen import _inside_depth
+    kn = np.array(ks.knoten, dtype=np.float64).reshape(-1, 3)[:, :2]
+    pts = [kn]
+    for a, b in ks.kanten:
+        n = max(2, int(np.ceil(np.hypot(*(kn[b] - kn[a])) / 0.01)) + 1)
+        pts.append(kn[a] + np.linspace(0, 1, n)[:, None] * (kn[b] - kn[a]))
+    pts = np.vstack(pts)
+    q = kn[:, 0]
+    seite = "rechts" if q.min() >= 0 else "links" if q.max() <= 0 else "überspannend"
+    inside, dist = _inside_depth(pts, np.asarray(profil, dtype=np.float64))
+    ref = pts[inside] if inside.any() else pts
+    tief = float(dist[inside].max()) if inside.any() else 0.0
+    mp = pts[inside][int(np.argmax(dist[inside]))] if inside.any() else ref[int(np.argmin(np.abs(ref[:, 0])))]
+    ks_pt = ref[int(np.argmin(np.abs(ref[:, 0])))]
+    low = ref[int(np.argmin(ref[:, 1]))]
+    return {"seite": seite, "einragtiefe_m": tief,
+            "massgebender_punkt": {"QG": float(mp[0]), "HG": float(mp[1])},
+            "kleinster_seitenabstand": {"QG": float(ks_pt[0]), "HG": float(ks_pt[1]),
+                                        "abstand_gleisachse_m": float(abs(ks_pt[0]))},
+            "niedrigster_punkt": {"QG": float(low[0]), "HG": float(low[1])},
+            "bbox": {"QG_min": float(q.min()), "HG_min": float(kn[:, 1].min()),
+                     "QG_max": float(q.max()), "HG_max": float(kn[:, 1].max())},
+            "ragt_ein": bool(inside.any()),
+            "kennwerte_aus": "Knoten (manuell)"}
+
+
+# ---------------------------------------------------------------------- Engstellen anlegen / löschen
+def _stem(rep: dict[str, Any]) -> Path:
+    return Path(rep["outputs"]["json"][:-len(".json")])
+
+
+def _naechste_nr(rep: dict[str, Any]) -> int:
+    eng = rep["engstellen"]
+    nrs = [o["nr"] for o in eng["objekte"]] + list(eng.get("geloescht", []))
+    return max(nrs, default=0) + 1
+
+
+def neue_engstelle(res: Any) -> int:
+    """Legt eine leere, manuell zu erfassende Engstelle im Ergebnis an (noch ohne Dateien).
+    Gespeichert wird sie erst mit `speichern` (mindestens 2 Knoten); vorher `verwerfen` möglich."""
+    rep = res.report
+    if rep.get("engstellen") is None:
+        raise ValueError("Sektion wurde ohne Engstellen-Erkennung ausgewertet")
+    nr = _naechste_nr(rep)
+    rep["engstellen"]["objekte"].append({
+        "nr": nr, "seite": "–", "punkte": 0, "punkte_im_profil": 0, "einragtiefe_m": None,
+        "massgebender_punkt": None, "kleinster_seitenabstand": None, "niedrigster_punkt": None,
+        "bbox": None, "knoten": [], "anzahl_knoten": 0, "einrastabstand_max_m": None,
+        "hinweis": "manuell erfasst", "neu": True})
+    rep["engstellen"]["objekte"].sort(key=lambda o: o["nr"])
+    return nr
+
+
+def verwerfen_falls_neu(res: Any, nr: int) -> bool:
+    """Entfernt eine angelegte, aber nie gespeicherte Engstelle wieder."""
+    objs = res.report["engstellen"]["objekte"]
+    o = next((x for x in objs if x["nr"] == nr), None)
+    if o is not None and o.get("neu") and "bearbeitet" not in o:
+        objs.remove(o)
+        return True
+    return False
+
+
+def _bericht_schreiben(rep: dict[str, Any]) -> Path | None:
+    fj = Path(rep["outputs"]["json"])
+    if not fj.parent.exists():
+        return None
+    from verebnen import write_json
+    rep_file = dict(rep)
+    rep_file["outputs"] = {k: v for k, v in rep["outputs"].items() if k != "json"}
+    write_json(fj, rep_file)
+    return fj
+
+
+def engstelle_loeschen(res: Any, nr: int) -> list[Path]:
+    """Löscht Engstelle E<nr> einer Sektion: Eintrag im Bericht und ihre Dateien (CSV, Kanten-CSV, .lue).
+    Die Nummer wird nicht wiederverwendet. Rückgabe: entfernte Dateien."""
+    rep = res.report
+    eng = rep["engstellen"]
+    o = next(x for x in eng["objekte"] if x["nr"] == nr)
+    eng["objekte"].remove(o)
+    if not o.get("neu") or "bearbeitet" in o:
+        eng.setdefault("geloescht", []).append(nr)
+    res.lue_objekte[:] = [lo for lo in res.lue_objekte if getattr(lo, "nr", None) != nr]
+    stem = _stem(rep)
+    weg: list[Path] = []
+    for suffix in (f"_E{nr:02d}.csv", f"_E{nr:02d}_kanten.csv", f"_E{nr:02d}.lue"):
+        f = Path(f"{stem}{suffix}")
+        if f.exists():
+            f.unlink()
+            weg.append(f)
+    for key in ("engstellen", "lue"):
+        if key in rep["outputs"]:
+            rep["outputs"][key] = [x for x in rep["outputs"][key] if not str(x).endswith(
+                (f"_E{nr:02d}.csv", f"_E{nr:02d}.lue"))]
+    _bericht_schreiben(rep)
+    return weg
+
+
+def _neues_lue_objekt(res: Any, nr: int, ks: KnotenSatz, seite: str) -> Any:
+    """LueObjekt für eine manuell erfasste Engstelle aus den Sektionsdaten des Berichts."""
+    from types import SimpleNamespace as NS
+
+    import lue as LUE
+    from verebnen import Meta
+    rep = res.report
+    meta = Meta(dict(rep["meta"]))
+    fr = rep["frame"]
+    frame = NS(t=np.asarray(fr["t"], dtype=np.float64), c=np.asarray(fr["origin"], dtype=np.float64))
+    half = float(meta.raw.get("SectionLength_m", 0) or 0) / 2 or float(rep["filter"]["half_width_m"])
+    kn = np.array(ks.knoten, dtype=np.float64).reshape(-1, 3)
+    e = NS(ketten=[kn[:, :2]], ketten_s=[kn[:, 2]], seite=seite, nr=nr)
+    return LUE.objekt_aus_engstelle(meta, frame, e, half)
+
+
 # ---------------------------------------------------------------------- Speichern
 def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
     """Schreibt die bearbeitete Engstelle E<nr> einer Sektion zurück:
@@ -184,8 +303,9 @@ def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
     station = float(rep["station_m"])
     objs = rep["engstellen"]["objekte"]
     o = next(x for x in objs if x["nr"] == nr)
-    stem = Path(rep["outputs"]["json"][:-len(".json")])
+    stem = _stem(rep)
     written: list[Path] = []
+    kw = kennwerte(ks, np.asarray(rep["engstellen"]["profil"], dtype=np.float64))
 
     # Knoten-CSV: Kopf der bisherigen Datei übernehmen
     fn = Path(f"{stem}_E{nr:02d}.csv")
@@ -197,6 +317,9 @@ def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
                 break
             if not ln.startswith("# Kette,") and not ln.startswith("# manuell bearbeitet"):
                 hdr.append(ln[2:] if ln.startswith("# ") else ln[1:])
+    if not hdr:
+        hdr = [f"Gleis: {rep.get('track', '')}", f"Station: {station:.4f} m",
+               f"Engstelle: E{nr:02d} ({kw['seite']}), manuell erfasst"]
     stamp = datetime.now().isoformat(timespec="seconds")
     hdr += [f"manuell bearbeitet: {stamp}; Knoten-Nr. wie in der .lue, Kanten in _E{nr:02d}_kanten.csv"]
     komp = ks.komponenten()
@@ -215,10 +338,15 @@ def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
 
     # .lue
     lo_idx = next((i for i, lo in enumerate(res.lue_objekte) if getattr(lo, "nr", None) == nr), None)
-    if lo_idx is not None and res.lue_vorlage is not None:
+    if res.lue_vorlage is not None:
         import lue as LUE
+        if lo_idx is None:                       # neue oder bisher ohne .lue: aus Sektionsdaten anlegen
+            res.lue_objekte.append(_neues_lue_objekt(res, nr, ks, kw["seite"]))
+            res.lue_objekte.sort(key=lambda x: getattr(x, "nr", 0) or 0)
+            lo_idx = next(i for i, lo in enumerate(res.lue_objekte) if getattr(lo, "nr", None) == nr)
         lo = replace(res.lue_objekte[lo_idx], knoten=[(q, h, station + s) for q, h, s in ks.knoten],
-                     kanten=[(a + 1, b + 1) for a, b in ks.kanten])
+                     kanten=[(a + 1, b + 1) for a, b in ks.kanten],
+                     seite="L" if kw["seite"] == "links" else "R")
         res.lue_objekte[lo_idx] = lo
         fl = Path(f"{stem}_E{nr:02d}.lue")
         LUE.write_lue(fl, [lo], LUE.LueVorlage.from_file(res.lue_vorlage))
@@ -226,13 +354,13 @@ def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
 
     # Bericht
     o.update(ks.als_dict())
+    o.update(kw)
     o["bearbeitet"] = stamp
     o["anzahl_knoten"] = len(ks.knoten)
-    fj = Path(rep["outputs"]["json"])
-    if fj.exists():
-        from verebnen import write_json
-        rep_file = {k: v for k, v in rep.items()}
-        rep_file["outputs"] = {k: v for k, v in rep["outputs"].items() if k != "json"}
-        write_json(fj, rep_file)
+    for key, f in (("engstellen", fn), ("lue", Path(f"{stem}_E{nr:02d}.lue"))):
+        if f in written and str(f) not in rep["outputs"].setdefault(key, []):
+            rep["outputs"][key].append(str(f))
+    fj = _bericht_schreiben(rep)
+    if fj is not None:
         written.append(fj)
     return written

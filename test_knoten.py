@@ -257,3 +257,86 @@ def test_profil_und_meta_in_windows_kodierung(tmp_path: Path) -> None:
     m = tmp_path / "x.meta"
     m.write_bytes(("# Gleis Süd\n" + EXAMPLE_META).encode("cp1252"))
     assert V.parse_meta(m).track_name
+
+
+def test_kennwerte() -> None:
+    import engstellen as E
+    pr = E.rect_profile()
+    ks = K.KnotenSatz([[2.8, 1.0, 0.0], [2.3, 1.0, 0.0], [2.3, 2.0, 0.0], [2.8, 2.0, 0.0]], [(0, 1), (1, 2), (2, 3)])
+    kw = K.kennwerte(ks, pr)
+    assert kw["seite"] == "rechts" and kw["ragt_ein"]
+    assert kw["einragtiefe_m"] == pytest.approx(0.30, abs=1e-6)
+    assert kw["kleinster_seitenabstand"]["abstand_gleisachse_m"] == pytest.approx(2.30)
+    assert kw["niedrigster_punkt"]["HG"] == pytest.approx(1.0)
+    aussen = K.KnotenSatz([[2.7, 1.0, 0.0], [2.9, 1.0, 0.0]], [(0, 1)])
+    assert not K.kennwerte(aussen, pr)["ragt_ein"]
+    quer = K.KnotenSatz([[-1.0, 4.8, 0.0], [1.0, 4.8, 0.0]], [(0, 1)])
+    assert K.kennwerte(quer, pr)["seite"] == "überspannend"
+
+
+def test_engstelle_loeschen_und_neu_in_gui(app, tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    from PySide6 import QtCore
+
+    import gui
+    import knoten_editor
+    import kor as KOR
+    from make_demo import make
+    from test_gui import _wait
+    monkeypatch.setattr(knoten_editor.QMessageBox, "warning", lambda *a, **k: None)
+    src = tmp_path / "in"
+    make(src, "Sek_A", mast=True)
+    w = gui.MainWindow(QtCore.QSettings(str(tmp_path / "gui.ini"), QtCore.QSettings.IniFormat))
+    w.load_folder(src)
+    w.g_eng.setChecked(True)
+    w.o_png.setChecked(False)
+    w.lue_file.setText(str(_vorlage(tmp_path / "v.lue")))
+    w.start()
+    _wait(app, w)
+    w.table.selectRow(0)
+    w._show_selected()
+    out = src / "auswertung"
+    stem = "Gls4_km_26749.600"
+    assert (out / f"{stem}_E01.csv").exists() and (out / f"{stem}_E01.lue").exists()
+
+    # löschen
+    w.eng_table.selectRow(0)
+    w.engstellen_loeschen(bestaetigt=True)
+    assert not (out / f"{stem}_E01.csv").exists() and not (out / f"{stem}_E01.lue").exists()
+    assert w.eng_table.rowCount() == 0 and w.table.item(0, gui.C_ENG).text() == "0"
+    assert [p[0] for p in KOR.read_kor(out / "engstellen.kor")] == [1000]         # nur Gleispunkt
+    rep = json.loads((out / f"{stem}.json").read_text(encoding="utf-8"))
+    assert rep["engstellen"]["objekte"] == [] and rep["engstellen"]["geloescht"] == [1]
+    assert not (out / "engstellen_gesamt.lue").exists()                           # veraltete Datei entfernt
+
+    # neue Engstelle anlegen, aber verwerfen
+    ed = w.engstelle_neu()
+    assert ed.neu and ed.b_setzen.isChecked() and w.eng_table.rowCount() == 1
+    ed.close()
+    assert w.eng_table.rowCount() == 0
+
+    # neue Engstelle zeichnen und speichern -> E02 (Nummer 1 wird nicht wiederverwendet)
+    ed = w.engstelle_neu()
+    assert ed.nr == 2
+    assert not ed.speichern()                              # < 2 Knoten
+    for q, h in [(2.2, 0.5), (2.2, 1.5), (2.7, 1.5)]:
+        sel = ed.ausgewaehlte_knoten()
+        ed._merken()
+        neu = ed.ks.einfuegen_nach(sel[-1] if sel else None, (q, h, 0.0), verbinden=bool(sel))
+        ed._refresh(auswahl=[neu])
+    assert ed.ks.kanten == [(0, 1), (1, 2)]
+    assert ed.speichern()
+    ed.close()
+    assert w.eng_table.rowCount() == 1 and w.eng_table.item(0, 0).text() == "E02"
+    assert w.eng_table.item(0, 1).text() == "rechts" and w.eng_table.item(0, 2).text() == "2.200"
+    assert w.table.item(0, gui.C_ENG).text() == "1"
+    kn = L.read_lue_knoten(out / f"{stem}_E02.lue")[0]
+    assert [k[:2] for k in kn] == [(2.2, 0.5), (2.2, 1.5), (2.7, 1.5)] and all(k[3] == "R" for k in kn)
+    assert L.read_lue_kanten(out / "engstellen_gesamt.lue")[0] == [(1, 2), (2, 3)]
+    assert [p[0] for p in KOR.read_kor(out / "engstellen.kor")] == [1000, 1001, 1002, 1003]
+    csv = np.loadtxt(out / f"{stem}_E02.csv", delimiter=",", comments="#")
+    assert csv.shape == (3, 6)
+    o = json.loads((out / f"{stem}.json").read_text(encoding="utf-8"))["engstellen"]["objekte"][0]
+    assert o["nr"] == 2 and o["einragtiefe_m"] == pytest.approx(0.40, abs=1e-6) and o["seite"] == "rechts"
+    w.close()

@@ -265,7 +265,7 @@ class MainWindow(QMainWindow):
         self.eng_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.eng_table.horizontalHeader().setStretchLastSection(True)
         self.eng_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.eng_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.eng_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.eng_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.eng_table.cellDoubleClicked.connect(lambda r, c: self.knoten_bearbeiten(r))
         eng_box = QWidget()
@@ -277,6 +277,14 @@ class MainWindow(QMainWindow):
                                  "(auch per Doppelklick auf die Zeile)")
         self.b_knoten.clicked.connect(lambda: self.knoten_bearbeiten(self.eng_table.currentRow()))
         eb.addWidget(self.b_knoten)
+        self.b_eng_neu = QPushButton("Neue Engstelle …")
+        self.b_eng_neu.setToolTip("Engstelle in der markierten Sektion von Hand zeichnen")
+        self.b_eng_neu.clicked.connect(self.engstelle_neu)
+        self.b_eng_del = QPushButton("Engstelle löschen")
+        self.b_eng_del.setToolTip("Markierte Engstelle(n) samt CSV/.lue löschen (Strg+A: alle der Sektion)")
+        self.b_eng_del.clicked.connect(lambda: self.engstellen_loeschen())
+        eb.addWidget(self.b_eng_neu)
+        eb.addWidget(self.b_eng_del)
         eb.addStretch(1)
         el.addLayout(eb)
         el.addWidget(self.eng_table)
@@ -716,10 +724,21 @@ class MainWindow(QMainWindow):
         objs = eng.get("objekte", [])
         self.eng_table.setRowCount(len(objs))
         for i, o in enumerate(objs):
-            ks = o["kleinster_seitenabstand"]
-            vals = [f"E{o['nr']:02d}", o["seite"], f"{ks['abstand_gleisachse_m']:.3f}", f"{ks['HG']:+.3f}",
-                    f"{o['niedrigster_punkt']['HG']:+.3f}", f"{o['einragtiefe_m']:.3f}", o["anzahl_knoten"],
-                    "; ".join(x for x in (o["hinweis"], "manuell bearbeitet" if o.get("bearbeitet") else "") if x)]
+            ks = o.get("kleinster_seitenabstand") or {}
+            npkt = o.get("niedrigster_punkt") or {}
+
+            def fmt(v: Any, f: str) -> str:
+                return "–" if v is None else format(v, f)
+            hin = [o.get("hinweis") or ""]
+            if o.get("neu") and "bearbeitet" not in o:
+                hin.append("noch nicht gespeichert")
+            elif o.get("bearbeitet") and o.get("hinweis") != "manuell erfasst":
+                hin.append("manuell bearbeitet")
+            if o.get("ragt_ein") is False:
+                hin.append("ragt nicht in das Profil")
+            vals = [f"E{o['nr']:02d}", o["seite"], fmt(ks.get("abstand_gleisachse_m"), ".3f"),
+                    fmt(ks.get("HG"), "+.3f"), fmt(npkt.get("HG"), "+.3f"), fmt(o.get("einragtiefe_m"), ".3f"),
+                    o["anzahl_knoten"], "; ".join(x for x in hin if x)]
             for c, v in enumerate(vals):
                 self.eng_table.setItem(i, c, _item(v, align_right=c in (2, 3, 4, 5, 6)))
         self.tabs.setTabText(1, f"Engstellen ({len(objs)})" if eng else "Engstellen")
@@ -753,17 +772,83 @@ class MainWindow(QMainWindow):
         if ed is None or not ed.isVisible():
             ed = KnotenEditor(res, nr, row, self)
             ed.gespeichert.connect(self._knoten_gespeichert)
+            ed.geschlossen.connect(self._editor_geschlossen)
             self.editoren[key] = ed
         ed.show()
         ed.raise_()
         ed.activateWindow()
         return ed
 
+    def _ausgewaehlte_sektion(self) -> tuple[int, V.SectionResult | None]:
+        row = self.table.currentRow()
+        res = self.results.get(row)
+        if res is None or res.error or not (res.report.get("engstellen") is not None):
+            QMessageBox.information(self, APP_NAME, "Bitte zuerst eine mit Engstellen-Erkennung ausgewertete "
+                                    "Sektion markieren.")
+            return row, None
+        return row, res
+
+    def engstelle_neu(self):
+        import knoten as K
+        row, res = self._ausgewaehlte_sektion()
+        if res is None:
+            return None
+        nr = K.neue_engstelle(res)
+        self._show_selected()
+        objs = res.report["engstellen"]["objekte"]
+        i = next(k for k, o in enumerate(objs) if o["nr"] == nr)
+        self.eng_table.selectRow(i)
+        self._append_log(f"{res.name}: neue Engstelle E{nr:02d} angelegt – Punkte in die Grafik klicken, "
+                         "dann speichern", logging.INFO)
+        return self.knoten_bearbeiten(i)
+
+    def engstellen_loeschen(self, bestaetigt: bool = False) -> None:
+        import knoten as K
+        row, res = self._ausgewaehlte_sektion()
+        if res is None:
+            return
+        objs = res.report["engstellen"]["objekte"]
+        zeilen = sorted({i.row() for i in self.eng_table.selectionModel().selectedRows()})
+        nrs = [objs[i]["nr"] for i in zeilen if i < len(objs)]
+        if not nrs:
+            QMessageBox.information(self, APP_NAME, "Bitte die zu löschende(n) Engstelle(n) markieren.")
+            return
+        namen = ", ".join(f"E{n:02d}" for n in nrs)
+        if not bestaetigt and QMessageBox.question(
+                self, APP_NAME, f"{res.name}: {namen} löschen?\n\nDie zugehörigen CSV- und .lue-Dateien werden "
+                "entfernt, .kor und Gesamt-.lue neu geschrieben.") != QMessageBox.Yes:
+            return
+        for n in nrs:
+            ed = self.editoren.pop((row, n), None)
+            if ed is not None:
+                ed.geaendert = False
+                ed.close()
+            K.engstelle_loeschen(res, n)
+        self._append_log(f"{res.name}: {namen} gelöscht", logging.INFO)
+        self._ausgaben_aktualisieren(row)
+
+    def _editor_geschlossen(self, row: int, nr: int) -> None:
+        import knoten as K
+        res = self.results.get(row)
+        if res is not None and res.report.get("engstellen") and K.verwerfen_falls_neu(res, nr):
+            self._append_log(f"{res.name}: neue Engstelle E{nr:02d} verworfen (nicht gespeichert)", logging.INFO)
+            if self.table.currentRow() == row:
+                self._show_selected()
+
     def _knoten_gespeichert(self, row: int, nr: int) -> None:
         res = self.results.get(row)
         if res is None:
             return
-        self._append_log(f"{res.name}: Knoten von E{nr:02d} manuell bearbeitet und gespeichert", logging.INFO)
+        self._append_log(f"{res.name}: Engstelle E{nr:02d} manuell bearbeitet und gespeichert", logging.INFO)
+        self._ausgaben_aktualisieren(row)
+
+    def _ausgaben_aktualisieren(self, row: int) -> None:
+        """Nach manuellen Änderungen: Gesamt-.lue, .kor und Anzeige der Sektion aktualisieren."""
+        res = self.results.get(row)
+        if res is None:
+            return
+        n_eng = sum(1 for o in res.report["engstellen"]["objekte"] if not (o.get("neu") and "bearbeitet" not in o))
+        self.table.item(row, C_ENG).setText(str(n_eng))
         vorlage = res.lue_vorlage
         out = Path(res.report["outputs"]["json"]).parent
         gleicher_ordner = [self.results[r] for r in sorted(self.results) if not self.results[r].error

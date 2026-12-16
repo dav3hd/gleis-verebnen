@@ -43,6 +43,17 @@ python gui.py <ordner>   # Ordner direkt laden
     `_E01_kanten.csv` (Kante, Von, Bis). Im JSON-Bericht stehen `knoten_bearbeitet`/`kanten_bearbeitet`;
     die automatisch erkannten Knoten bleiben dort erhalten. Die Knoten-Nr. entspricht der .lue.
   - In der .lue werden beliebige Kanten als Satz 5003 (Kante-Nr, Von, Bis) geschrieben.
+- **Engstellen löschen / neu anlegen** (Reiter Engstellen):
+  - *Engstelle löschen*: löscht die markierte(n) Engstelle(n) einer Sektion; Strg+A markiert alle.
+    Die Dateien `_E01.csv`, `_E01_kanten.csv` und `_E01.lue` werden entfernt, `.kor` und Gesamt-`.lue`
+    neu geschrieben. Im JSON-Bericht stehen die gelöschten Nummern unter `geloescht`; sie werden nicht
+    wieder vergeben.
+  - *Neue Engstelle …*: legt in der markierten Sektion eine leere Engstelle mit der nächsten freien Nummer an
+    und öffnet den Knoten-Editor im Modus „Punkte setzen“. Wird das Fenster ohne Speichern geschlossen,
+    verschwindet die Engstelle wieder. Beim Speichern (mindestens 2 Knoten) werden CSV, Kanten-CSV, JSON,
+    `.kor` und, mit LUE-Vorlage, `.lue` geschrieben.
+  - Bei manuell erfassten oder bearbeiteten Engstellen werden Seite, Einragtiefe, kleinster Seitenabstand
+    und niedrigster Punkt aus den gezeichneten Knoten und Kanten berechnet (`kennwerte_aus` im Bericht).
 
 ## Aufruf (Kommandozeile)
 ```
