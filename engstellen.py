@@ -222,6 +222,7 @@ def _raster_intern(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams, s: np.nd
     """Fenster, Dichtefilter und Belegungsraster (gemeinsam für Erkennung und KI-Merkmale)."""
     from scipy import ndimage
 
+    # Fenster = Profil + Rand; nur Punkte darin werden betrachtet
     poly = np.asarray(p.profile, dtype=np.float64)
     q0 = min(poly[:, 0].min(), 0.0) - p.margin
     q1 = max(poly[:, 0].max(), 0.0) + p.margin
@@ -242,6 +243,7 @@ def _raster_intern(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams, s: np.nd
                          "q": q, "h": h, "sv": sv, "raster": None}
     if q.size == 0:
         return d
+    # Punkte auf Rasterzellen verteilen: Anzahl je Zelle und Summen von s / s² (für die KI-Merkmale)
     c = p.cell
     nx, ny = int(np.ceil((q1 - q0) / c)), int(np.ceil((h1 - h0) / c))
     ix = np.clip(((q - q0) / c).astype(np.int64), 0, nx - 1)
@@ -252,7 +254,8 @@ def _raster_intern(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams, s: np.nd
     s_sq = np.zeros((ny, nx))
     np.add.at(s_sum, (iy, ix), sv)
     np.add.at(s_sq, (iy, ix), sv * sv)
-    occ = cnt >= p.min_pts
+    occ = cnt >= p.min_pts                     # belegt = mindestens min_pts Punkte in der Zelle
+    # Lückenschluss (closing mit Kreisscheibe Radius close_r): kleine Löcher im Objekt füllen
     r = max(1, int(round(p.close_r / c)))
     disk = np.hypot(*np.mgrid[-r:r + 1, -r:r + 1]) <= r
     occ_c = ndimage.binary_closing(np.pad(occ, r), disk)[r:-r, r:-r] | occ
@@ -276,7 +279,7 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
     from skimage import measure
 
     p = p or EngstellenParams()
-    d = _raster_intern(qg, hg, p, s)
+    d = _raster_intern(qg, hg, p, s)                     # Schritt 1-2: Fenster, Dichtefilter, Raster
     poly, q0, q1, h0, h1 = d["poly"], d["q0"], d["q1"], d["h0"], d["h1"]
     q, h, sv = d["q"], d["h"], d["sv"]
     result: dict[str, Any] = {"fenster": {"QG": [q0, q1], "HG": [h0, h1]}, "profil": poly.tolist(),
@@ -289,6 +292,7 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
         # KI: nur belegte Zellen behalten, die das Modell als Engstellen-Kante einstuft (plus Band)
         import ki_modell
         prob = ki_modell.vorhersage(p.ki_modell, d["raster"], poly)
+        # Zellen ab Schwelle, um ki_band aufgeweitet (damit Kantenzellen-Nachbarn nicht abreißen)
         k = max(1, int(round(p.ki_band / c)))
         behalten = ndimage.binary_dilation(prob >= p.ki_schwelle, structure=np.ones((3, 3), bool), iterations=k)
         from ki_merkmale import wirkbereich

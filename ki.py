@@ -30,6 +30,8 @@ log = logging.getLogger("ki")
 # ---------------------------------------------------------------------------------------------- Referenzen
 def referenzen(sek: dict[str, Any], lue: list[Path], berichte: Path | None,
                auch_unbearbeitet: bool) -> tuple[list, str]:
+    """Referenz-Polylinien einer Sektion aus allen .lue-Dateien und ggf. dem JSON-Bericht sammeln;
+    zweiter Rückgabewert = Namen der Quellen fürs Protokoll."""
     poly: list = []
     quellen = []
     for f in lue:
@@ -46,6 +48,7 @@ def referenzen(sek: dict[str, Any], lue: list[Path], berichte: Path | None,
 
 
 def _sektionen(a: argparse.Namespace, opt: V.Options):
+    """Alle Sektionen der Eingabe nacheinander laden: liefert (Punkte, Referenzen, Quelle)."""
     for meta, laz in V.collect_pairs(a.inputs):
         try:
             sek = M.lade_sektion(meta, laz, opt)
@@ -57,6 +60,7 @@ def _sektionen(a: argparse.Namespace, opt: V.Options):
 
 
 def cmd_export(a: argparse.Namespace, opt: V.Options) -> int:
+    """ki.py export: je Sektion mit Referenz eine <name>.npz (Merkmale x, Ziel y, Gewicht w) schreiben."""
     a.ziel.mkdir(parents=True, exist_ok=True)
     n = 0
     for sek, poly, quelle in _sektionen(a, opt):
@@ -77,6 +81,7 @@ def cmd_export(a: argparse.Namespace, opt: V.Options) -> int:
 
 
 def cmd_train(a: argparse.Namespace) -> int:
+    """ki.py train: alle .npz laden und das Modell trainieren (PyTorch erst hier nötig)."""
     import ki_modell as KM
     bsp = KM.lade_beispiele(a.beispiele)
     erg = KM.trainieren(bsp, a.modell, epochen=a.epochen, batch=a.batch, groesse=a.ausschnitt, lr=a.lr,
@@ -91,6 +96,7 @@ def _abstaende(von: np.ndarray, nach: np.ndarray, schritt: float = 0.01) -> np.n
     if not len(von) or not len(nach):
         return np.array([])
     pts = []
+    # Strecken in Punkte im Abstand `schritt` zerlegen, dann je Punkt der Abstand zur anderen Linie
     for x0, y0, x1, y1 in von:
         n = max(1, int(np.hypot(x1 - x0, y1 - y0) / schritt))
         t = np.linspace(0, 1, n + 1)
@@ -100,6 +106,8 @@ def _abstaende(von: np.ndarray, nach: np.ndarray, schritt: float = 0.01) -> np.n
 
 
 def vergleich(engstellen: list, ref: list) -> dict[str, float]:
+    """Automatische Linien mit der Referenz vergleichen, in beide Richtungen:
+    ref->auto groß = Referenz verfehlt (Engstelle fehlt/zu klein); auto->ref groß = Linie ohne Referenz."""
     auto = [(k, [(i, i + 1) for i in range(len(k) - 1)]) for e in engstellen for k in e.ketten]
     sa, sr = M.strecken(auto), M.strecken(ref)
     d_ra, d_ar = _abstaende(sr, sa), _abstaende(sa, sr)
@@ -116,6 +124,7 @@ def cmd_bewerten(a: argparse.Namespace, opt: V.Options) -> int:
     import copy
 
     import engstellen as E
+    # zwei Parametersätze: gleiche Einstellungen, einmal ohne und einmal mit KI-Modell
     p_regel = copy.copy(opt.eng_params)
     p_regel.ki_modell = None
     p_ki = copy.copy(opt.eng_params)
@@ -130,12 +139,14 @@ def cmd_bewerten(a: argparse.Namespace, opt: V.Options) -> int:
     if not zeilen:
         log.error("keine Sektion mit Referenz gefunden")
         return 1
+    # Tabelle auf der Konsole, darunter Mittelwerte je Verfahren
     spalten = list(zeilen[0])
     print("  ".join(f"{s:>12}" if i > 1 else f"{s:<24}" if i == 0 else f"{s:<8}" for i, s in enumerate(spalten)))
     for z in zeilen:
         print("  ".join(f"{str(z[s]):>12}" if i > 1 else f"{z[s]:<24}" if i == 0 else f"{z[s]:<8}"
                         for i, s in enumerate(spalten)))
     def mittel(werte: list[float]) -> float:
+        """Mittelwert ohne nan (nan = Sektion ohne Linie; Achtung: fällt dadurch aus dem Mittel)."""
         w = [x for x in werte if x == x]
         return float(np.mean(w)) if w else float("nan")
 
@@ -155,6 +166,7 @@ def cmd_bewerten(a: argparse.Namespace, opt: V.Options) -> int:
 
 # ---------------------------------------------------------------------------------------------- CLI
 def main(argv: list[str] | None = None) -> int:
+    # gemeinsame Optionen: alle Optionen von verebnen.py (basis) und die Referenz-Quellen (ref)
     basis = V.parser(add_help=False)
     ref = argparse.ArgumentParser(add_help=False)
     ref.add_argument("--lue", type=Path, nargs="*", default=[], help="manuell erfasste .lue-Datei(en)")
@@ -163,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     ref.add_argument("--auch-unbearbeitet", action="store_true",
                      help="auch nicht bearbeitete (automatische) Engstellen aus den Berichten als Referenz")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    # drei Unterbefehle: export, train, bewerten
     sub = ap.add_subparsers(dest="befehl", required=True)
     e = sub.add_parser("export", parents=[basis, ref], help="Trainingsbeispiele (.npz) erzeugen")
     e.add_argument("--ziel", type=Path, required=True, help="Ordner für die Trainingsbeispiele")
@@ -189,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)-7s %(message)s")
     if a.befehl == "train":
         return cmd_train(a)
+    # export/bewerten: Engstellen-Optionen wie verebnen.py; das KI-Modell selbst setzt nur 'bewerten' ein
     a.engstellen = True
     if a.eng_ki and a.befehl == "export":
         log.warning("--eng-ki wird beim Export ignoriert")

@@ -446,6 +446,7 @@ class MainWindow(QMainWindow):
         f.addRow(self.eng_sicht)
         f.addRow("Lücken schließen bis:", self.eng_gap)
         f.addRow("Mindestdichte (rel.):", self.eng_dichte)
+        # optionales KI-Modell: leer = rein regelbasiert; Schwelle = ab welcher Wahrscheinlichkeit eine Zelle bleibt
         self.eng_ki = QLineEdit()
         self.eng_ki.setPlaceholderText("optional: KI-Modell (.pt), leer = nur Regeln")
         self.eng_ki.setToolTip("Mit ki.py trainiertes Modell: blendet vor der Kantenbildung Personen, Bewuchs usw. "
@@ -586,6 +587,7 @@ class MainWindow(QMainWindow):
             self.pr_file.setText(f)
 
     def _choose_ki(self) -> None:
+        """Dateiauswahl für das KI-Modell (.pt aus ki.py train)."""
         f, _ = QFileDialog.getOpenFileName(self, "KI-Modell wählen", "", "PyTorch-Modell (*.pt);;Alle (*)")
         if f:
             self.eng_ki.setText(f)

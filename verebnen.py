@@ -810,6 +810,7 @@ def write_lue_gesamt(results: list[SectionResult], out_dir: Path, vorlage: Path 
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Kommandozeile: Argumente lesen -> Options -> alle Paare auswerten."""
     ap = parser()
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)-7s %(message)s")
@@ -884,6 +885,7 @@ def parser(add_help: bool = True) -> argparse.ArgumentParser:
 
 
 def optionen(a: argparse.Namespace) -> Options:
+    """Argumente der Kommandozeile in ein Options-Objekt übersetzen (Gegenstück zu gui.build_options)."""
     opt = Options(out_dir=a.out, half_width=a.half_width, alpha_source=a.alpha_source,
                   direction_source=a.direction_source, laz_out=a.laz_out,
                   write_dxf=not a.no_dxf, write_png=not a.no_png,
@@ -907,12 +909,14 @@ def optionen(a: argparse.Namespace) -> Options:
 
 
 def _main(a: argparse.Namespace, opt: Options) -> int:
+    """Alle Paare auswerten, Sammeldateien schreiben, Übersicht auf der Konsole ausgeben.
+    Rückgabe 0 = alles ohne Fehler, 1 = mindestens eine Sektion mit Fehler, 2 = nichts gefunden."""
     pairs = collect_pairs(a.inputs)
     if not pairs:
         log.error("Keine verarbeitbaren .meta/.laz-Paare gefunden")
         return 2
     results: list[SectionResult] = []
-    for m, l in pairs:
+    for m, l in pairs:                                    # Fehler einer Sektion stoppt die anderen nicht
         try:
             results.append(process_pair(m, l, opt))
         except Exception as exc:
