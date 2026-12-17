@@ -6,6 +6,13 @@ Ein Ordner mit Paaren <name>.meta / <name>.laz (gleicher Name je Sektion) wird e
 alle oder ausgewählte Sektionen werden ausgewertet. Die Auswertung läuft in einem
 Hintergrund-Thread; Ergebnisse, Kontrollen, Engstellen und der Kontrollplot werden je Sektion
 angezeigt. Rechenkern ist verebnen.process_pair (identisch zur Kommandozeile).
+
+Aufbau:
+  scan_folder      Ordner nach Paaren .meta/.laz durchsuchen
+  Worker           wertet die Sektionen nacheinander im Hintergrund-Thread aus (Oberfläche bleibt bedienbar)
+  MainWindow       Hauptfenster: links Einstellungen, Mitte Sektionstabelle, unten Reiter
+                   (Kontrollplot, Engstellen, Kontrollen, Protokoll); öffnet den Knoten-Editor
+Ablauf: Ordner laden -> build_options() liest die Felder -> Worker -> _on_result füllt die Tabelle.
 """
 from __future__ import annotations
 
@@ -34,6 +41,7 @@ LAZ_SUFFIXES = (".laz", ".las")
 # ----------------------------------------------------------------------------- Ordner einlesen
 @dataclass
 class SectionEntry:
+    """Eine Sektion im Eingabeordner; meta/laz = None, wenn die Partnerdatei fehlt."""
     name: str
     meta: Path | None
     laz: Path | None
@@ -72,6 +80,7 @@ def scan_folder(folder: Path) -> list[SectionEntry]:
 
 # ----------------------------------------------------------------------------- Hintergrund-Auswertung
 class _LogBridge(QObject):
+    # Qt-Signal als Brücke: Log-Meldungen aus dem Rechen-Thread sicher in den Oberflächen-Thread bringen
     message = Signal(str, int)
 
 
@@ -91,6 +100,8 @@ class QtLogHandler(logging.Handler):
 
 
 class Worker(QObject):
+    """Wertet die Liste (Tabellenzeile, Sektion) nacheinander aus; läuft in einem QThread.
+    Meldet Fortschritt und Ergebnisse über Signale, die Oberfläche reagiert darauf."""
     started_section = Signal(int, str)
     finished_section = Signal(int, object)     # (Zeilenindex, SectionResult)
     progress = Signal(int, int)
@@ -121,6 +132,7 @@ class Worker(QObject):
             results.append(res)
             self.finished_section.emit(row, res)
             self.progress.emit(k + 1, len(self.jobs))
+        # Am Ende Sammeldateien für alle ausgewerteten Sektionen schreiben (Übersicht, Gesamt-.lue, .kor)
         if results:
             V.write_summary(results, self.opt.out_dir)
             V.write_lue_gesamt(results, self.opt.out_dir, self.opt.lue_vorlage)
@@ -133,6 +145,7 @@ class Worker(QObject):
 
 # ----------------------------------------------------------------------------- Hilfs-Widgets
 def _dspin(value: float, lo: float, hi: float, step: float, decimals: int, suffix: str = " m") -> QDoubleSpinBox:
+    """Zahlenfeld mit Nachkommastellen (Standard-Einheit Meter)."""
     w = QDoubleSpinBox()
     w.setRange(lo, hi)
     w.setDecimals(decimals)
@@ -150,6 +163,7 @@ def _ispin(value: int, lo: int, hi: int) -> QSpinBox:
 
 
 def _item(text: Any, align_right: bool = False) -> QTableWidgetItem:
+    """Nicht editierbare Tabellenzelle."""
     it = QTableWidgetItem("" if text is None else str(text))
     it.setFlags(it.flags() & ~Qt.ItemIsEditable)
     if align_right:
@@ -184,6 +198,7 @@ class ImageView(QLabel):
 
 
 # ----------------------------------------------------------------------------- Hauptfenster
+# Spalten der Sektionstabelle und Hintergrundfarben für den Status
 COLS = ["", "Sektion", "Status", "Station", "Punkte", "α [rad]", "Rauschen", "Engstellen", "Kontrollen"]
 C_CHECK, C_NAME, C_STATUS, C_STATION, C_POINTS, C_ALPHA, C_NOISE, C_ENG, C_CHECKS = range(len(COLS))
 OK_COLOR, WARN_COLOR, ERR_COLOR, RUN_COLOR = QColor("#d8f0dd"), QColor("#fff1c9"), QColor("#f8d4d0"), QColor("#dbe8f7")
@@ -196,12 +211,13 @@ class MainWindow(QMainWindow):
         self.resize(1500, 900)
         # Einstellungen werden beim Schließen gespeichert; Tests übergeben eine eigene Datei
         self.settings = settings if settings is not None else QSettings("gleis-verebnen", "gui")
-        self.entries: list[SectionEntry] = []
-        self.results: dict[int, V.SectionResult] = {}
-        self.editoren: dict[tuple[int, int], Any] = {}
+        self.entries: list[SectionEntry] = []                 # Sektionen im Ordner (= Tabellenzeilen)
+        self.results: dict[int, V.SectionResult] = {}         # Tabellenzeile -> Ergebnis
+        self.editoren: dict[tuple[int, int], Any] = {}        # (Zeile, Engstellen-Nr.) -> offener Knoten-Editor
         self.thread: QThread | None = None
         self.worker: Worker | None = None
 
+        # Log-Meldungen des Rechenkerns im Reiter „Protokoll“ anzeigen
         self.log_handler = QtLogHandler()
         self.log_handler.bridge.message.connect(self._append_log)
         V.log.addHandler(self.log_handler)
@@ -239,6 +255,7 @@ class MainWindow(QMainWindow):
         folders.addRow("Ausgabe:", row_out)
         root.addLayout(folders)
 
+        # links Einstellungen, rechts (oben Sektionstabelle / unten Reiter)
         split = QSplitter(Qt.Horizontal)
         split.addWidget(self._build_settings())
 
@@ -254,6 +271,7 @@ class MainWindow(QMainWindow):
         self.table.itemSelectionChanged.connect(self._show_selected)
         mid.addWidget(self.table)
 
+        # Reiter: Kontrollplot | Engstellen (Tabelle + Knöpfe) | Kontrollen | Protokoll
         self.tabs = QTabWidget()
         self.image = ImageView()
         self.tabs.addTab(self.image, "Kontrollplot")
@@ -341,6 +359,8 @@ class MainWindow(QMainWindow):
         m.addAction(a)
 
     def _build_settings(self) -> QWidget:
+        """Linke Spalte: Gruppen Verebnung, Rauschfilter, Engstellen, Ausgaben.
+        Die Felder werden in build_options() zu verebnen.Options zusammengesetzt."""
         box = QWidget()
         lay = QVBoxLayout(box)
 
@@ -484,6 +504,7 @@ class MainWindow(QMainWindow):
     }
 
     def _load_settings(self) -> None:
+        """Gespeicherte Feldwerte (QSettings, unter Windows in der Registry) wiederherstellen."""
         for key, (attr, kind, default) in self._SETTINGS.items():
             w = getattr(self, attr)
             v = self.settings.value(key, default)
@@ -559,6 +580,7 @@ class MainWindow(QMainWindow):
         return str(Path(self.in_edit.text()) / "auswertung") if self.in_edit.text().strip() else ""
 
     def load_folder(self, folder: Path) -> None:
+        """Ordner einlesen und die Sektionstabelle neu füllen (vollständige Paare sind angehakt)."""
         if not folder.is_dir():
             if str(folder).strip():
                 QMessageBox.warning(self, APP_NAME, f"Ordner nicht gefunden:\n{folder}")
@@ -595,6 +617,7 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- Optionen
     def build_options(self) -> V.Options:
+        """Alle Einstellfelder in ein verebnen.Options-Objekt übersetzen (wie die Kommandozeilen-Optionen)."""
         import engstellen as E
         opt = V.Options(
             out_dir=Path(self.out_dir_str()),
@@ -634,6 +657,8 @@ class MainWindow(QMainWindow):
                 if e.ok and self.table.item(r, C_CHECK).checkState() == Qt.Checked]
 
     def start(self) -> None:
+        """Auswertung der angehakten Sektionen starten: Optionen prüfen, betroffene Editoren schließen,
+        Worker in einem eigenen Thread starten und seine Signale verbinden."""
         jobs = self.selected_jobs()
         if not jobs:
             QMessageBox.information(self, APP_NAME, "Keine Sektion ausgewählt.")
@@ -687,6 +712,7 @@ class MainWindow(QMainWindow):
         self.b_cancel.setEnabled(on)
 
     def _on_result(self, row: int, res: V.SectionResult) -> None:
+        """Eine Sektion ist fertig: Ergebnis merken und die Tabellenzeile füllen."""
         self.results[row] = res
         rep = res.report
         if res.error:
@@ -723,6 +749,7 @@ class MainWindow(QMainWindow):
                 cell.setBackground(color if color is not None else QColor(Qt.transparent))
 
     def _show_selected(self) -> None:
+        """Reiter für die markierte Sektion füllen: Kontrollplot, Engstellen-Tabelle, Kontrollen."""
         row = self.table.currentRow()
         res = self.results.get(row)
         self.eng_table.setRowCount(0)
@@ -770,6 +797,7 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- Knoten-Editor
     def knoten_bearbeiten(self, eng_row: int):
+        """Knoten-Editor für die Engstelle in Zeile eng_row öffnen (je Engstelle höchstens ein Fenster)."""
         from knoten_editor import KnotenEditor
         row = self.table.currentRow()
         res = self.results.get(row)
@@ -802,6 +830,7 @@ class MainWindow(QMainWindow):
         return row, res
 
     def engstelle_neu(self):
+        """Leere Engstelle anlegen und den Editor dafür öffnen; ohne Speichern wird sie wieder verworfen."""
         import knoten as K
         row, res = self._ausgewaehlte_sektion()
         if res is None:
@@ -816,6 +845,7 @@ class MainWindow(QMainWindow):
         return self.knoten_bearbeiten(i)
 
     def engstellen_loeschen(self, bestaetigt: bool = False) -> None:
+        """Markierte Engstellen samt Dateien löschen und Sammelausgaben neu schreiben."""
         import knoten as K
         row, res = self._ausgewaehlte_sektion()
         if res is None:
@@ -841,6 +871,7 @@ class MainWindow(QMainWindow):
         self._ausgaben_aktualisieren(row)
 
     def _editor_geschlossen(self, row: int, nr: int) -> None:
+        """Editor geschlossen: nie gespeicherte neue Engstelle wieder entfernen."""
         import knoten as K
         res = self.results.get(row)
         if res is not None and res.report.get("engstellen") and K.verwerfen_falls_neu(res, nr):
@@ -883,6 +914,7 @@ class MainWindow(QMainWindow):
             self._show_selected()
 
     def _append_log(self, text: str, level: int) -> None:
+        """Meldung im Protokoll-Reiter anhängen (Fehler rot, Warnungen gelb)."""
         if level >= logging.ERROR:
             text = f'<span style="color:#b3261e">{text}</span>'
         elif level >= logging.WARNING:

@@ -39,6 +39,7 @@ BBOX_MARGIN_M = 0.01        # Toleranz der Bounding-Box-Prüfung
 
 
 # ----------------------------------------------------------------------------- Meta
+# Inhalt der .meta-Datei (Schlüssel=Wert). f() liest eine Zahl, vec() einen 3D-Vektor "x;y;z".
 @dataclass
 class Meta:
     raw: dict[str, str]
@@ -103,6 +104,7 @@ def parse_meta(path_or_text: str | Path) -> Meta:
 
 
 # ----------------------------------------------------------------------------- Frame
+# Gleisachsensystem am TrackCenter: t = entlang des Gleises, n = waagerecht nach rechts, v = nach oben.
 @dataclass
 class Frame:
     c: np.ndarray   # Ursprung (TrackCenter)
@@ -123,6 +125,7 @@ def build_frame(meta: Meta, direction_source: str = "vector") -> Frame:
     """Baut das Achsensystem. direction_source: 'vector' (DirectionVector_m) oder
     'angles' (AzimuthAngle_rad/VerticalAngle_rad, höhere Stellenzahl)."""
     c = meta.vec("TrackCenter_m")
+    # t: Stationierungsrichtung aus dem Richtungsvektor oder aus Azimut + Längsneigung
     if direction_source == "vector":
         t = _unit(meta.vec("DirectionVector_m"))
     elif direction_source == "angles":
@@ -130,8 +133,9 @@ def build_frame(meta: Meta, direction_source: str = "vector") -> Frame:
         t = _unit(np.array([math.sin(az) * math.cos(va), math.cos(az) * math.cos(va), math.sin(va)]))
     else:
         raise ValueError(f"unbekannte direction_source {direction_source!r}")
-    n = _unit(np.array([t[1], -t[0], 0.0]))
-    v = _unit(np.cross(n, t))
+    n = _unit(np.array([t[1], -t[0], 0.0]))     # waagerecht, 90° rechts von t
+    v = _unit(np.cross(n, t))                   # senkrecht auf t und n, zeigt nach oben
+    # Plausibilität: n muss von der linken zur rechten Schiene zeigen
     lr = meta.vec("RightRail_m") - meta.vec("LeftRail_m")
     if float(np.dot(n, lr)) <= 0.0:
         raise ValueError(
@@ -184,8 +188,10 @@ class AlphaResult:
 def determine_alpha(meta: Meta, frame: Frame, source: str = "meta", quiet: bool = False) -> AlphaResult:
     """Bestimmt α aus der gewählten Quelle und wählt das Vorzeichen so, dass beide
     Schienenpunkte HG ≈ 0 liefern (rechte Schiene höher -> α > 0 dreht sie nach unten)."""
+    # Schienenpunkte ins (noch ungedrehte) Gleissystem: daran wird das Vorzeichen geprüft
     rails = np.vstack([meta.vec("LeftRail_m"), meta.vec("RightRail_m")])
     _, q, h = to_track(frame, rails)
+    # Betrag von α aus der gewählten Quelle
     if source == "meta":
         raw = meta.f("InclinationCw_rad")
     elif source == "rails":
@@ -199,6 +205,7 @@ def determine_alpha(meta: Meta, frame: Frame, source: str = "meta", quiet: bool 
         _, hg = rotate_cant(q, h, a)
         return float(hg[0]), float(hg[1])
 
+    # beide Vorzeichen ausprobieren: richtig ist das, bei dem beide Schienen auf HG ≈ 0 landen
     rp, rm = resid(abs(raw)), resid(-abs(raw))
     ep, em = max(map(abs, rp)), max(map(abs, rm))
     note = ""
@@ -231,6 +238,8 @@ def grid_neighbor_counts(x: np.ndarray, y: np.ndarray, cell: float) -> np.ndarra
     y = np.asarray(y, dtype=np.float64)
     if x.size == 0:
         return np.zeros(0, dtype=np.int64)
+    # Idee: Punkte in Zellen einsortieren, je Zelle zählen, dann für jede Zelle die Zählungen der
+    # 3x3 Nachbarzellen aufsummieren (Suche der Nachbarzelle per binärer Suche in den sortierten Zellnummern).
     ix = np.floor((x - x.min()) / cell).astype(np.int64) + 1   # +1: Rand für Nachbar -1
     iy = np.floor((y - y.min()) / cell).astype(np.int64) + 1
     w = int(iy.max()) + 2                                         # kein Überlauf iy±1 in Nachbarspalte
@@ -253,6 +262,7 @@ def grid_noise_mask(x: np.ndarray, y: np.ndarray, cell: float, min_neighbors: in
 
 # ----------------------------------------------------------------------------- LAZ / Kontrollen
 def read_crs(las: Any) -> dict[str, Any]:
+    """Koordinatensystem aus dem LAZ-Kopf (nur zur Information im Bericht)."""
     info: dict[str, Any] = {"wkt": None, "epsg": None, "name": None, "vlrs": []}
     for vlr in list(las.header.vlrs) + list(getattr(las, "evlrs", None) or []):
         info["vlrs"].append(f"{vlr.user_id}/{vlr.record_id}: {vlr.description}".strip())
@@ -271,6 +281,7 @@ def read_crs(las: Any) -> dict[str, Any]:
 
 
 def check_bbox(las: Any, c: np.ndarray, margin: float = BBOX_MARGIN_M) -> dict[str, Any]:
+    """Liegt der TrackCenter in der Punktwolke? Sonst passen .meta und LAZ nicht zusammen."""
     mins = np.asarray(las.header.mins, dtype=np.float64)
     maxs = np.asarray(las.header.maxs, dtype=np.float64)
     inside = bool(np.all(c >= mins - margin) and np.all(c <= maxs + margin))
@@ -288,6 +299,7 @@ def _check(name: str, value: float, expected: float, tol: float, unit: str) -> d
 
 
 def validate(meta: Meta, frame: Frame, alpha: float) -> list[dict[str, Any]]:
+    """Kontrollen: Schienen müssen nach der Transformation bei QG = ±Spurweite/2, HG = 0, s = 0 liegen."""
     L, R = meta.vec("LeftRail_m"), meta.vec("RightRail_m")
     gauge = meta.f("Gauge_m") if meta.get("Gauge_m") else float(np.linalg.norm(R - L))
     qg, hg, s = transform(frame, np.vstack([L, R]), alpha)
@@ -311,6 +323,7 @@ def validate(meta: Meta, frame: Frame, alpha: float) -> list[dict[str, Any]]:
 
 # ----------------------------------------------------------------------------- Writer
 def base_name(meta: Meta) -> str:
+    """Dateiname-Stamm aller Ausgaben einer Sektion, z. B. 'Gls4_km_26749.600'."""
     safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in meta.track_name)
     return f"{safe}_{meta.chainage:.3f}"
 
@@ -345,6 +358,7 @@ def write_csv(path: Path, header: list[str], cols: dict[str, np.ndarray]) -> Non
 
 def write_dxf(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, rails_hg: np.ndarray,
               title: str, noise: np.ndarray | None = None, eng: dict[str, Any] | None = None) -> None:
+    """2D-DXF in QG/HG: Punkte, Schienen, Ursprung, optional Bezugsprofil und Engstellen-Linien."""
     import ezdxf
     doc = ezdxf.new("R2010")
     doc.header["$INSUNITS"] = 6  # Meter
@@ -382,8 +396,9 @@ def write_dxf(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, 
 def write_png(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, rails_hg: np.ndarray,
               title: str, rgb: np.ndarray | None = None, noise: np.ndarray | None = None,
               eng: dict[str, Any] | None = None) -> None:
+    """Kontrollbild: Punkte (ggf. in RGB), Rauschen, Schienen, Profil, Engstellen."""
     import matplotlib
-    matplotlib.use("Agg")
+    matplotlib.use("Agg")                      # ohne Bildschirm zeichnen
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(12, 7), dpi=150)
     keep = np.ones(len(qg), dtype=bool) if noise is None else ~noise
@@ -424,6 +439,7 @@ def write_png(path: Path, qg: np.ndarray, hg: np.ndarray, rails_qg: np.ndarray, 
 
 def write_laz(path: Path, las: Any, mask: np.ndarray, qg: np.ndarray, hg: np.ndarray, s: np.ndarray,
               noise: np.ndarray | None = None) -> None:
+    """LAZ mit X = QG, Y = HG, Z = s und allen übrigen Attributen der Quelle (z. B. für CloudCompare)."""
     import copy
     import laspy
     header = laspy.LasHeader(point_format=copy.deepcopy(las.header.point_format), version=las.header.version)
@@ -481,6 +497,8 @@ def _json_default(o: Any) -> Any:
 
 
 # ----------------------------------------------------------------------------- Ablauf
+# Options: alle Einstellungen eines Laufs (aus Kommandozeile oder GUI).
+# SectionResult: Ergebnis einer Sektion (Bericht, Fehler, .lue-Objekte, Messpunkte für den Knoten-Editor).
 @dataclass
 class Options:
     out_dir: Path
@@ -520,13 +538,16 @@ EDITOR_MAX_PUNKTE = 200_000
 
 
 def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult:
+    """Wertet eine Sektion (.meta + .laz) vollständig aus und schreibt alle Ausgaben."""
     import laspy
+    # --- 1. Meta lesen, Gleissystem und Überhöhungswinkel bestimmen
     meta = parse_meta(meta_path)
     name = base_name(meta)
     log.info("=== %s  (%s, %s)", name, meta_path.name, laz_path.name)
     frame = build_frame(meta, opt.direction_source)
     alpha = determine_alpha(meta, frame, opt.alpha_source)
 
+    # --- 2. Punktwolke lesen und prüfen, ob sie zur .meta passt
     las = laspy.read(laz_path)
     crs = read_crs(las)
     log.info("CRS: %s (EPSG %s)", crs.get("name") or "nicht im Header", crs.get("epsg"))
@@ -537,6 +558,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
             f"{bbox['mins']} – {bbox['maxs']}. Vermutlich falsches Koordinatensystem "
             f"(Meta vs. LAZ, z. B. GK4 vs. UTM32) oder falsches Dateipaar.")
 
+    # --- 3. Transformation ins Gleissystem und Filter auf die Sektionslänge |s| <= Halbbreite
     pts = np.column_stack([np.asarray(las.x, dtype=np.float64),
                            np.asarray(las.y, dtype=np.float64),
                            np.asarray(las.z, dtype=np.float64)])
@@ -549,6 +571,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
     if n_kept == 0:
         log.warning("Keine Punkte nach Filter!")
 
+    # --- 4. optionaler Rauschfilter: Punkte mit zu wenigen Nachbarn markieren oder entfernen
     noise: np.ndarray | None = None
     denoise_info: dict[str, Any] = {"enabled": opt.denoise}
     if "classification" in las.point_format.dimension_names and n_kept:
@@ -576,6 +599,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
             noise = None
     n_out = len(qg)
 
+    # --- 5. optionale Engstellen-Erkennung (engstellen.detect) im Schnitt um die Station oder über die Hülle
     eng: dict[str, Any] | None = None
     eng_punkte: np.ndarray | None = None
     if opt.engstellen:
@@ -590,8 +614,8 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
         (fq0, fq1), (fh0, fh1) = eng["fenster"]["QG"], eng["fenster"]["HG"]
         qs, hs = qg[sel], hg[sel]
         win = (qs >= fq0) & (qs <= fq1) & (hs >= fh0) & (hs <= fh1)
-        eng_punkte = np.column_stack([qs[win], hs[win]])
-        if len(eng_punkte) > EDITOR_MAX_PUNKTE:
+        eng_punkte = np.column_stack([qs[win], hs[win]])     # Hintergrund-Punkte für den Knoten-Editor
+        if len(eng_punkte) > EDITOR_MAX_PUNKTE:                  # zu viele: zufällige Auswahl (schneller)
             eng_punkte = eng_punkte[np.random.default_rng(0).choice(len(eng_punkte), EDITOR_MAX_PUNKTE,
                                                                     replace=False)]
         eng["modus"] = opt.eng_modus
@@ -606,10 +630,12 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
                      e.niedrigster_punkt[1], e.einragtiefe, sum(len(k) for k in e.ketten),
                      f"  [{e.hinweis}]" if e.hinweis else "")
 
+    # --- 6. Kontrollen (Schienenlage, Spurweite, Azimut)
     checks = validate(meta, frame, alpha.alpha)
     rails_qg, rails_hg, _ = transform(frame, np.vstack([meta.vec("LeftRail_m"), meta.vec("RightRail_m")]),
                                       alpha.alpha)
 
+    # --- 7. Ausgaben schreiben: CSV (immer), DXF, PNG, LAZ, je Engstelle eine CSV
     opt.out_dir.mkdir(parents=True, exist_ok=True)
     stem = opt.out_dir / name
     hdr = header_lines(meta, alpha, frame, laz_path, hw, (
@@ -646,6 +672,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
             fn = Path(f"{stem}_E{e.nr:02d}.csv")
             write_engstelle_csv(fn, meta, e, eng, laz_path)
             outputs["engstellen"].append(str(fn))
+    # --- 8. optional .lue je Engstelle (nur mit Vorlage-.lue)
     lue_objekte: list[Any] = []
     if eng is not None and opt.lue_vorlage is not None and eng["engstellen"]:
         import lue as LUE
@@ -664,6 +691,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
             for hinweis in obj.hinweise:
                 log.warning("E%02d: %s", e.nr, hinweis)
 
+    # --- 9. JSON-Bericht mit allen Zwischenergebnissen (Grundlage für GUI, Editor, .kor)
     all_ok = all(c["ok"] for c in checks)
     report = {
         "name": name,
@@ -703,6 +731,7 @@ def process_pair(meta_path: Path, laz_path: Path, opt: Options) -> SectionResult
 
 
 def _alpha_alternatives(meta: Meta, frame: Frame) -> dict[str, float | None]:
+    """α aus allen drei Quellen (nur zum Vergleich im Bericht)."""
     out: dict[str, float | None] = {}
     for src in ("meta", "rails", "cant"):
         try:

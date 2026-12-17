@@ -2,6 +2,12 @@
 
 Knoten: (QG, HG, s) im gedrehten Gleissystem, QG mit Vorzeichen (rechts positiv), s = Abstand zur
 Profilebene (km = Station + s). Kanten: Paare von Knotenindizes (0-basiert intern, 1-basiert nach außen).
+
+Aufbau:
+  KnotenSatz        das Datenmodell des Knoten-Editors (Knoten + Kanten) mit allen Bearbeitungsschritten
+  kennwerte()       Seite, Einragtiefe usw. aus den bearbeiteten Knoten neu berechnen
+  neue_engstelle(), engstelle_loeschen(), speichern()
+                    Engstellen anlegen/löschen und den bearbeiteten Stand in CSV, .lue und JSON zurückschreiben
 """
 from __future__ import annotations
 
@@ -23,6 +29,7 @@ class KnotenSatz:
     # ------------------------------------------------------------------ Aufbau
     @classmethod
     def aus_lue_objekt(cls, obj: Any, station: float) -> "KnotenSatz":
+        """Aus einem .lue-Objekt (km der Knoten -> s = km - Station)."""
         kn = [[float(q), float(h), float(km) - station] for q, h, km in obj.knoten]
         return cls(kn, [_norm(a - 1, b - 1) for a, b in obj.kanten_oder_kette()])
 
@@ -67,10 +74,11 @@ class KnotenSatz:
         wird der neue Knoten nur an i angeschlossen. Ohne `punkt` liegt er in der Mitte der geteilten Kante,
         am Kettenende 5 cm neben i. Ohne `verbinden` bleibt er unverbunden."""
         n = len(self.knoten)
-        if i is None or n == 0 or i >= n:
+        if i is None or n == 0 or i >= n:                  # ohne Auswahl: am Ende anhängen
             i = n - 1
         neu = i + 1
         folge = self.nachfolger(i) if (verbinden and i >= 0) else None
+        # Lage: Mitte der geteilten Kante, am Kettenende 5 cm nach außen, sonst Ursprung
         if punkt is None:
             if folge is not None:
                 punkt = tuple((np.array(self.knoten[i]) + np.array(self.knoten[folge])) / 2)
@@ -93,7 +101,7 @@ class KnotenSatz:
 
     def loeschen(self, indizes: list[int], nachbarn_verbinden: bool = True) -> None:
         """Löscht Knoten. Hat ein gelöschter Knoten genau zwei Nachbarn, werden diese verbunden."""
-        for i in sorted(set(indizes), reverse=True):
+        for i in sorted(set(indizes), reverse=True):       # von hinten, damit Indizes gültig bleiben
             if not 0 <= i < len(self.knoten):
                 continue
             nb = [b if a == i else a for a, b in self.kanten if i in (a, b)]
@@ -101,7 +109,7 @@ class KnotenSatz:
             if nachbarn_verbinden and len(nb) == 2:
                 self.kanten.append(_norm(*nb))
             del self.knoten[i]
-            self.kanten = [(a - (a > i), b - (b > i)) for a, b in self.kanten]
+            self.kanten = [(a - (a > i), b - (b > i)) for a, b in self.kanten]   # Indizes nachrücken
         self._aufraeumen()
 
     def block_einfuegen(self, nach: int | None, punkte: list[list[float]],
@@ -145,6 +153,8 @@ class KnotenSatz:
         for a, b in self.kanten:
             nb[a].append(b)
             nb[b].append(a)
+        # Vorgehen: je zusammenhängender Gruppe Kanten ablaufen; Start bevorzugt an einem Ende (nur eine
+        # offene Kante). Jede abgelaufene Kante wird verbraucht; was übrig bleibt, wird ein weiterer Zug.
         offen = {_norm(a, b) for a, b in self.kanten}
         zuege: list[list[int]] = []
         besucht: set[int] = set()
@@ -178,6 +188,7 @@ class KnotenSatz:
                 zuege.append(zug)
             if not any(start0 in z or any(k in z for k in komp) for z in zuege):
                 zuege.append([start0])                    # einzelner Knoten ohne Kante
+        # Züge hintereinander in einen neuen Satz schreiben; Knoten in mehreren Zügen werden wiederholt
         neu = KnotenSatz()
         gesehen: set[int] = set()
         doppelt: list[int] = []
@@ -199,6 +210,7 @@ class KnotenSatz:
         return (i, i + 1) in self.kanten
 
     def setze_verbindung(self, i: int, an: bool) -> None:
+        """Kante i–(i+1) setzen oder entfernen (Haken „→ nächster“ im Editor)."""
         if not 0 <= i < len(self.knoten) - 1:
             return
         if an and (i, i + 1) not in self.kanten:
@@ -216,6 +228,7 @@ class KnotenSatz:
             return sel
         if (richtung < 0 and sel[0] == 0) or (richtung > 0 and sel[-1] == len(self.knoten) - 1):
             return sel
+        # nur die Knotenwerte tauschen; die Kanten bleiben an ihrer Position (Zeile i–i+1)
         for i in (sel if richtung < 0 else sel[::-1]):
             j = i + richtung
             self.knoten[i], self.knoten[j] = self.knoten[j], self.knoten[i]
@@ -232,6 +245,7 @@ class KnotenSatz:
             while b < len(self.knoten) - 1 and self.verbunden(b):
                 b += 1
             sel = list(range(a, b + 1))
+        # Auswahl in zusammenhängende Blöcke zerlegen; je Block Knoten und innere Kanten spiegeln
         bloecke: list[tuple[int, int]] = []
         for i in sel:
             if bloecke and i == bloecke[-1][1] + 1:
@@ -263,11 +277,13 @@ class KnotenSatz:
         return True
 
     def kanten_loeschen(self, nummern: list[int]) -> None:
+        """Kanten nach ihrer Nummer in der Liste entfernen."""
         for k in sorted(set(nummern), reverse=True):
             if 0 <= k < len(self.kanten):
                 del self.kanten[k]
 
     def kante_setzen(self, k: int, von: int, bis: int) -> None:
+        """Kante k auf von–bis ändern (mit Prüfung auf Gültigkeit und Doppelte)."""
         n = len(self.knoten)
         if von == bis or not (0 <= von < n and 0 <= bis < n):
             raise ValueError(f"Kante muss zwei verschiedene Knoten 1…{n} verbinden")
@@ -278,6 +294,7 @@ class KnotenSatz:
         self._aufraeumen()
 
     def _aufraeumen(self) -> None:
+        """Kanten normieren (kleinerer Index zuerst), Schleifen und Doppelte entfernen, sortieren."""
         seen: list[tuple[int, int]] = []
         for a, b in self.kanten:
             e = _norm(a, b)
@@ -289,7 +306,7 @@ class KnotenSatz:
     def komponenten(self) -> list[int]:
         """Komponenten-Nr. (1-basiert, nach erstem Knoten) je Knoten."""
         n = len(self.knoten)
-        parent = list(range(n))
+        parent = list(range(n))                            # Union-Find: Vertreter je Gruppe
 
         def find(x: int) -> int:
             while parent[x] != x:
@@ -323,12 +340,14 @@ class KnotenSatz:
         return out
 
     def als_dict(self) -> dict[str, Any]:
+        """Bearbeiteter Stand für den JSON-Bericht (Nummern 1-basiert wie in der .lue)."""
         return {"knoten_bearbeitet": [{"Nr": i + 1, "QG": q, "HG": h, "s": s}
                                       for i, (q, h, s) in enumerate(self.knoten)],
                 "kanten_bearbeitet": [[a + 1, b + 1] for a, b in self.kanten]}
 
 
 def _zahl(text: str) -> float:
+    """Zahl aus Text, Dezimalkomma erlaubt."""
     return float(text.strip().replace(",", "."))
 
 
@@ -348,6 +367,7 @@ def text_zu_punkten(text: str) -> list[list[float]]:
         ln = ln.strip()
         if not ln or ln.startswith("#"):
             continue
+        # Trennzeichen erkennen (Reihenfolge wichtig: Komma kann auch Dezimalzeichen sein)
         if "\t" in ln:
             f = ln.split("\t")
         elif ";" in ln:
@@ -376,6 +396,7 @@ def text_zu_punkten(text: str) -> list[list[float]]:
 
 
 def _norm(a: int, b: int) -> tuple[int, int]:
+    """Kante als (kleinerer, größerer) Index."""
     return (a, b) if a <= b else (b, a)
 
 
@@ -385,6 +406,7 @@ def kennwerte(ks: KnotenSatz, profil: np.ndarray) -> dict[str, Any]:
     (Kanten im 1-cm-Abstand abgetastet). Für manuell erfasste oder bearbeitete Engstellen."""
     from engstellen import _inside_depth
     kn = np.array(ks.knoten, dtype=np.float64).reshape(-1, 3)[:, :2]
+    # Prüfpunkte: alle Knoten plus Punkte im 1-cm-Abstand auf jeder Kante
     pts = [kn]
     for a, b in ks.kanten:
         n = max(2, int(np.ceil(np.hypot(*(kn[b] - kn[a])) / 0.01)) + 1)
@@ -411,10 +433,12 @@ def kennwerte(ks: KnotenSatz, profil: np.ndarray) -> dict[str, Any]:
 
 # ---------------------------------------------------------------------- Engstellen anlegen / löschen
 def _stem(rep: dict[str, Any]) -> Path:
+    """Dateistamm der Sektion (Pfad des JSON-Berichts ohne Endung)."""
     return Path(rep["outputs"]["json"][:-len(".json")])
 
 
 def _naechste_nr(rep: dict[str, Any]) -> int:
+    """Nächste freie Engstellen-Nummer; gelöschte Nummern werden nicht wiederverwendet."""
     eng = rep["engstellen"]
     nrs = [o["nr"] for o in eng["objekte"]] + list(eng.get("geloescht", []))
     return max(nrs, default=0) + 1
@@ -447,6 +471,7 @@ def verwerfen_falls_neu(res: Any, nr: int) -> bool:
 
 
 def _bericht_schreiben(rep: dict[str, Any]) -> Path | None:
+    """JSON-Bericht der Sektion neu schreiben (ohne den Eintrag auf sich selbst)."""
     fj = Path(rep["outputs"]["json"])
     if not fj.parent.exists():
         return None
@@ -535,6 +560,7 @@ def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
                header="\n".join(hdr) + "\nKette,Knoten,QG,HG,s,Station", comments="# ", encoding="utf-8")
     written.append(fn)
 
+    # Kanten-CSV (Von/Bis als Knotennummern)
     fk = Path(f"{stem}_E{nr:02d}_kanten.csv")
     np.savetxt(fk, np.array([(k + 1, a + 1, b + 1) for k, (a, b) in enumerate(ks.kanten)],
                             dtype=np.int64).reshape(-1, 3),
@@ -542,7 +568,7 @@ def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
                encoding="utf-8")
     written.append(fk)
 
-    # .lue
+    # .lue (nur mit Vorlage): vorhandenes Objekt aktualisieren oder neu anlegen
     lo_idx = next((i for i, lo in enumerate(res.lue_objekte) if getattr(lo, "nr", None) == nr), None)
     if res.lue_vorlage is not None:
         import lue as LUE
@@ -558,7 +584,7 @@ def speichern(ks: KnotenSatz, res: Any, nr: int) -> list[Path]:
         LUE.write_lue(fl, [lo], LUE.LueVorlage.from_file(res.lue_vorlage))
         written.append(fl)
 
-    # Bericht
+    # Bericht: bearbeitete Knoten/Kanten, neu berechnete Kennwerte, Zeitstempel
     o.update(ks.als_dict())
     o.update(kw)
     o["bearbeitet"] = stamp

@@ -4,13 +4,16 @@ Eine Engstelle ist jedes einzelne Objekt, das mit mindestens einem Messpunkt in 
 Bezugsprofil (Standard: Rechteck |QG| <= 2,60 m, 0,05 m < HG <= 5,00 m, d. h. Profil + 10 cm)
 einragt. Für jedes Objekt werden die Knoten seiner dem Gleis zugewandten Kante ausgegeben.
 
-Verfahren:
-  1. Belegungsraster (Zellgröße `cell`) im Analysefenster = Profil + Rand.
-  2. Lücken schließen (morphologisches Closing, Radius `close_r`), Objekte = Zusammenhangskomponenten.
-  3. Freien Raum vom Gleis aus fluten; Konturen des freien Raums (außen + Löcher) = Hüllkurve.
-  4. Konturen mit Douglas-Peucker vereinfachen; Eckpunkte dem nächstgelegenen Objekt zuordnen,
-     Punkte am Fensterrand verwerfen; Ketten je Objekt bilden.
-  5. Knoten auf den nächsten Messpunkt des Objekts einrasten (messgenau statt rastergenau).
+Verfahren (Funktion `detect`):
+  1. Fenster = Profil + Rand; vereinzelte Streupunkte relativ zur Dichte ausblenden (`min_dichte_rel`).
+  2. Belegungsraster (Zellgröße `cell`, belegt ab `min_pts` Punkten), Lücken schließen (morphologisches
+     Closing, Radius `close_r`). Objekte = zusammenhängende belegte Zellen, zu kleine = Rauschen.
+  3. Freien Raum vom Gleis aus fluten (Startpunkt Gleisachse QG = 0). Optional nur, was von der Achse aus
+     waagerecht sichtbar ist (`nur_sichtbar`): Rückseiten und Hohlräume fallen weg.
+  4. Kontur des freien Raums (Marching Squares) = gleiszugewandte Kante; Stücke dem angrenzenden Objekt
+     zuordnen; jedes Stück mit dem einseitigen Douglas-Peucker vereinfachen (`simplify_one_sided`).
+  5. Knoten auf den nächsten Messpunkt des Objekts einrasten (messgenau statt rastergenau, übernimmt s).
+  6. Ketten auf das Bezugsprofil zuschneiden; Objekte, die nicht einragen, verwerfen; Kennwerte je Objekt.
 """
 from __future__ import annotations
 
@@ -51,6 +54,7 @@ def load_profile(path: str) -> np.ndarray:
     return poly
 
 
+# Alle Stellschrauben der Erkennung (GUI-Reiter „Engstellen“ bzw. --eng-… in der Kommandozeile)
 @dataclass
 class EngstellenParams:
     profile: np.ndarray = field(default_factory=rect_profile)
@@ -69,6 +73,7 @@ class EngstellenParams:
     zuschneiden: bool = True   # Knotenketten auf das Bezugsprofil zuschneiden
 
 
+# Ergebnis je erkanntem Objekt; to_dict() liefert den Eintrag im JSON-Bericht
 @dataclass
 class Engstelle:
     nr: int
@@ -104,7 +109,8 @@ class Engstelle:
 def _inside_depth(pts: np.ndarray, poly: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """(inside-Maske, Abstand zum Polygonrand) je Punkt."""
     from matplotlib.path import Path as MPath
-    inside = MPath(poly).contains_points(pts)
+    inside = MPath(poly).contains_points(pts)                 # Punkt-im-Polygon-Test
+    # Abstand jedes Punkts zu jeder Polygonkante (Lotfußpunkt auf die Strecke begrenzt), davon das Minimum
     a, b = poly, np.roll(poly, -1, axis=0)
     ab = b - a
     t = np.clip(((pts[:, None, :] - a) * ab).sum(-1) / (ab * ab).sum(-1), 0, 1)
@@ -134,8 +140,9 @@ def simplify_one_sided(pts: np.ndarray, free: np.ndarray, tol: float, eps: float
     probe[:, 0] = np.clip(probe[:, 0], 0, free.shape[0] - 1)
     probe[:, 1] = np.clip(probe[:, 1], 0, free.shape[1] - 1)
     sigma = 1.0 if free[probe[:, 0], probe[:, 1]].mean() >= 0.5 else -1.0
+    # Douglas-Peucker ohne Rekursion: Abschnitte (a, b) auf einem Stapel abarbeiten
     keep = np.zeros(n, dtype=bool)
-    keep[[0, -1]] = True
+    keep[[0, -1]] = True                                  # Anfang und Ende bleiben immer
     stack = [(0, n - 1)]
     while stack:
         a, b = stack.pop()
@@ -151,9 +158,10 @@ def simplify_one_sided(pts: np.ndarray, free: np.ndarray, tol: float, eps: float
         else:
             d = (ab[0] * (P[:, 1] - A[1]) - ab[1] * (P[:, 0] - A[0])) / L   # >0: links
             sd = sigma * d                                                 # >0: zur freien Seite
+            # Überschreitung: auf der freien Seite zählt eps (streng), auf der Objektseite tol (großzügig)
             viol = np.maximum(sd - eps, -sd - tol)
         i = int(np.argmax(viol))
-        if viol[i] > 0:
+        if viol[i] > 0:                                   # schlimmster Punkt zu weit weg -> Knoten, teilen
             m = a + 1 + i
             keep[m] = True
             stack += [(a, m), (m, b)]
@@ -181,6 +189,7 @@ def clip_to_polygon(chain: np.ndarray, svals: np.ndarray, poly: np.ndarray) -> l
                 best = t
         return best
 
+    # Kette durchlaufen; bei jedem Wechsel innen/außen den Schnittpunkt mit dem Profilrand einfügen
     parts: list[tuple[list, list]] = []
     cur_p: list = []
     cur_s: list = []
@@ -248,8 +257,8 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
     occ_c = ndimage.binary_closing(np.pad(occ, r), disk)[r:-r, r:-r] | occ
 
     lab, nobj = ndimage.label(occ_c, structure=np.ones((3, 3)))
-    pt_lab = lab[iy, ix]
-    obj_npts = np.bincount(pt_lab, minlength=nobj + 1)
+    pt_lab = lab[iy, ix]                                  # Objektnummer je Messpunkt (0 = kein Objekt)
+    obj_npts = np.bincount(pt_lab, minlength=nobj + 1)    # Punkte je Objekt; zu kleine Objekte entfernen
     small = np.flatnonzero(obj_npts < p.min_obj_pts)
     small = small[small > 0]
     if small.size:
@@ -258,7 +267,7 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
         pt_lab = lab[iy, ix]
     result["objekte_gesamt"] = int(len(np.unique(lab)) - 1)
 
-    # freier Raum, der mit dem Gleis zusammenhängt
+    # --- Fluten: freier Raum, der mit dem Gleis zusammenhängt (Start in der Spalte QG = 0, unterste freie Zelle)
     fl, _ = ndimage.label(~occ_c)
     col = int(np.clip((0.0 - q0) / c, 0, nx - 1))
     seed = next((fl[j, col] for j in range(ny) if fl[j, col]), 0)
@@ -266,6 +275,7 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
     if p.nur_sichtbar and seed:
         # Schattenbereiche (Rückseiten, Hohlräume) gehören nicht zur Lichtraumkante: frei zählt nur, was von der
         # Gleisachse aus waagerecht oder von oben senkrecht ohne Hindernis erreichbar ist.
+        # waagerechte Sichtstrahlen: frei, solange in der Zeile zwischen Achse und Zelle nichts belegt ist
         vis = np.zeros_like(occ_c)
         vis[:, col:] = np.cumsum(occ_c[:, col:], axis=1) == 0
         vis[:, :col + 1] |= (np.cumsum(occ_c[:, :col + 1][:, ::-1], axis=1) == 0)[:, ::-1]
@@ -279,19 +289,22 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
         if sv_:
             F = fv == sv_
 
-    # nächstes Objekt je Zelle (für Zuordnung der Konturpunkte)
+    # --- Kontur: nächstes Objekt je Zelle (für Zuordnung der Konturpunkte)
     dist_cells, (ni, nj) = ndimage.distance_transform_edt(lab == 0, return_indices=True)
     near_lab = lab[ni, nj]
 
     chains: dict[int, list[np.ndarray]] = {}
-    Fp = np.pad(F, 1)
+    Fp = np.pad(F, 1)                                     # Rand, damit Konturen am Fensterrand geschlossen sind
+    # Toleranzen in Rasterzellen: eps = hinter der Kante (streng), tol = vor der Kante (großzügig)
     eps = (p.simplify_gleisseite if p.simplify_gleisseite is not None else 0.7 * c) / c
     tol = max(p.simplify / c, eps)
+    # Marching Squares: Grenzlinie des freien Raums (Wert 0,5 zwischen frei = 1 und belegt = 0)
     for cont in measure.find_contours(Fp.astype(float), 0.5):
         if len(cont) < 4:
             continue
         rows = np.clip(np.round(cont[:, 0] - 1).astype(int), 0, ny - 1)
         cols = np.clip(np.round(cont[:, 1] - 1).astype(int), 0, nx - 1)
+        # Objekt je Konturpunkt (0 = grenzt an kein Objekt, z. B. Fensterrand)
         labs = np.where(dist_cells[rows, cols] <= 1.5, near_lab[rows, cols], 0)
         closed = len(cont) > 2 and np.allclose(cont[0], cont[-1])
         if closed:
@@ -302,6 +315,7 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
                 cont, labs = np.roll(cont, -k0, axis=0), np.roll(labs, -k0)
             elif labs[0]:  # ganze Kontur gehört einem Objekt (freistehend) -> schließen
                 cont, labs = np.vstack([cont, cont[:1]]), np.append(labs, labs[0])
+        # Kontur in Stücke gleicher Objektnummer zerlegen, jedes Stück vereinfachen und in Meter umrechnen
         start = 0
         for i in range(1, len(labs) + 1):
             if i == len(labs) or labs[i] != labs[start]:
@@ -313,8 +327,9 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
                         np.column_stack([(g[:, 1] - 1 + 0.5) * c + q0, (g[:, 0] - 1 + 0.5) * c + h0]))
                 start = i
 
+    # --- je Objekt: einragend? Knoten einrasten, zuschneiden, Kennwerte
     pts_xy = np.column_stack([q, h])
-    inside, depth = _inside_depth(pts_xy, poly)
+    inside, depth = _inside_depth(pts_xy, poly)           # im Profil? Abstand zum Profilrand = Einragtiefe
     out: list[Engstelle] = []
     for k in range(1, nobj + 1):
         sel = pt_lab == k
@@ -326,8 +341,9 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
         if float(depth[ins].max()) < p.min_einragtiefe:
             continue  # ragt nur unwesentlich ein (Rand-Rauschen)
         oq, oh, os_ = q[sel], h[sel], sv[sel]
-        sub = cKDTree(pts_xy[sel])
+        sub = cKDTree(pts_xy[sel])                        # Suchbaum über die Messpunkte dieses Objekts
         snapped, snapped_s, dmax, hinweis = [], [], 0.0, ""
+        # Einrasten: jeder Knoten auf den nächsten Messpunkt (max. snap_max), übernimmt dessen s
         for ch in chains.get(k, []):
             d, j = sub.query(ch)
             keep = d <= p.snap_max
@@ -339,7 +355,7 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
             pairs = [part for a, b in pairs for part in clip_to_polygon(a, b, poly)]
         snapped = [a for a, _ in pairs]
         snapped_s = [b for _, b in pairs]
-        if not snapped:
+        if not snapped:                                   # Ersatz: ganz verdecktes Objekt -> Umriss als Knoten
             hinweis = "keine gleiszugewandte Kante sichtbar (verdeckt); Knoten = Objektumriss"
             m = np.pad(lab == k, 1)
             cont = max(measure.find_contours(m.astype(float), 0.5), key=len)
@@ -350,6 +366,7 @@ def detect(qg: np.ndarray, hg: np.ndarray, p: EngstellenParams | None = None,
             snapped = [np.column_stack([oq[j], oh[j]])]
             snapped_s = [os_[j]]
             dmax = float(d.max())
+        # Kennwerte aus den Punkten im Profil: maßgebend = tiefster Punkt (bei Gleichstand gleisnächster)
         iq, ih, idep = q[ins], h[ins], depth[ins]
         cand = np.flatnonzero(idep >= idep.max() - 0.001)
         n_idx = int(cand[np.argmin(np.abs(iq[cand]))])

@@ -34,6 +34,7 @@ def ist_ueberhoehung_mm(meta: dict[str, str]) -> float | None:
 
 
 def ist_spurweite_mm(meta: dict[str, str]) -> float | None:
+    """Ist-Spurweite aus Gauge_m [mm]."""
     try:
         return float(meta["Gauge_m"]) * 1000.0
     except (KeyError, ValueError):
@@ -41,6 +42,7 @@ def ist_spurweite_mm(meta: dict[str, str]) -> float | None:
 
 
 def _zahl(x: float | None) -> str:
+    """Zahl für den Text: ganze Zahlen ohne Nachkommastelle, sonst eine; fehlender Wert -> '?'."""
     if x is None:
         return "?"
     return f"{x:.1f}".rstrip("0").rstrip(".") if abs(x - round(x)) > 1e-9 else f"{round(x):d}"
@@ -62,6 +64,7 @@ def engstellen_knoten(o: dict[str, Any]) -> list[tuple[float, float, float]]:
 
 
 def profil_zeilen(report: dict[str, Any], profil_nr: int, s_behalten: bool = False) -> list[str]:
+    """Zeilen eines Profils: Gleispunkt k·1000, danach alle Engstellenknoten k·1000+1, +2, …"""
     fr = report["frame"]
     alpha = float(report["alpha"]["value_rad"])
     meta = report["meta"]
@@ -74,6 +77,7 @@ def profil_zeilen(report: dict[str, Any], profil_nr: int, s_behalten: bool = Fal
     if len(punkte) - 1 > MAX_PUNKTE:
         raise ValueError(f"{report['name']}: {len(punkte) - 1} Engstellenpunkte, im Tausenderblock "
                          f"sind höchstens {MAX_PUNKTE} möglich")
+    # QG/HG (und s) mit dem Gleissystem aus dem Bericht in Weltkoordinaten zurückrechnen
     p = np.array(punkte, dtype=np.float64)
     s = p[:, 2] if s_behalten else np.zeros(len(p))
     xyz = to_world(fr["origin"], fr["t"], fr["n"], fr["v"], alpha, p[:, 0], p[:, 1], s)
@@ -88,6 +92,7 @@ def sortierte_reports(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def kor_zeilen(reports: list[dict[str, Any]], nur_mit_engstellen: bool = False,
                s_behalten: bool = False) -> list[str]:
+    """Alle Profile nach Station sortiert und fortlaufend nummeriert (k = 1, 2, …)."""
     out: list[str] = []
     k = 0
     for rep in sortierte_reports(reports):
@@ -108,6 +113,7 @@ def write_kor(path: str | Path, reports: list[dict[str, Any]], nur_mit_engstelle
 
 
 def read_kor(path: str | Path) -> list[tuple[int, float, float, float, str]]:
+    """Liest eine .kor (Nummer, X, Y, Z, Text) – für Tests und Kontrollen."""
     out = []
     for ln in Path(path).read_text(encoding="cp1252").splitlines():
         if ln.strip():
