@@ -6,8 +6,15 @@
 - Grafik: Klick wählt den nächsten Knoten (Strg = hinzufügen), Ziehen verschiebt ihn,
   Doppelklick setzt einen neuen Knoten nach dem markierten (zwischen ihm und dem folgenden).
 - Zeichenmodus „Punkte setzen“: jeder Klick setzt einen Knoten und verbindet ihn mit dem vorherigen;
-  Klick auf einen vorhandenen Knoten verbindet dorthin; Rechtsklick beendet die Linie; optional Einrasten
-  auf den nächsten Messpunkt.
+  Klick auf einen vorhandenen Knoten: Nachbar -> verbinden, sonst seine Lage übernehmen; Rechtsklick beendet
+  die Linie; optional Einrasten auf den nächsten Messpunkt.
+
+Aufbau der Klasse KnotenEditor:
+  _build            Fenster aufbauen (links Tabelle + Knöpfe, rechts Grafik, unten Info + Speichern)
+  _refresh / _draw  Tabelle und Grafik aus dem Datenmodell self.ks (knoten.KnotenSatz) neu aufbauen
+  Aktionen          Knöpfe -> Methode von self.ks; vorher _merken() für Rückgängig
+  Maus              Klick, Ziehen, Doppelklick, Zeichenmodus, Mausrad-Zoom
+Alle Änderungen laufen über self.ks; die Anzeige wird danach immer komplett neu aufgebaut.
 - Strg+C / Strg+V: Knoten (mit ihren Kanten) zwischen Engstellen kopieren; auch Text aus Excel/CSV.
 - Mausrad: Zoom um den Mauszeiger.
 - Rückgängig (Strg+Z), Zurücksetzen, Speichern (CSV, Kanten-CSV, .lue, JSON).
@@ -50,6 +57,7 @@ def _zahl(text: str) -> float:
 
 
 class KnotenEditor(QDialog):
+    # Signale an das Hauptfenster: nach dem Speichern Ausgaben aktualisieren, beim Schließen aufräumen
     gespeichert = Signal(int, int)        # (Tabellenzeile der Sektion, Engstellen-Nr.)
     geschlossen = Signal(int, int)
 
@@ -61,15 +69,16 @@ class KnotenEditor(QDialog):
         obj = next(o for o in rep["engstellen"]["objekte"] if o["nr"] == nr)
         self.seite = obj["seite"]
         self.neu = bool(obj.get("neu")) and "bearbeitet" not in obj
+        # Ausgangsstand: bearbeiteter Stand aus dem Bericht, sonst .lue-Objekt, sonst erkannte Ketten
         lo = next((x for x in res.lue_objekte if getattr(x, "nr", None) == nr), None)
         ks = (K.KnotenSatz.aus_lue_objekt(lo, self.station) if lo is not None and "knoten_bearbeitet" not in obj
               else K.KnotenSatz.aus_report_objekt(obj))
         # Im Editor ist die Tabellenreihenfolge der Kantenzug (Kanten nur zwischen aufeinanderfolgenden Zeilen)
         self.ks, self.umbau_hinweise = ks.als_kantenzug()
-        self.original = self.ks.kopie()
+        self.original = self.ks.kopie()                  # für „Zurücksetzen“
         self.profil = np.array(rep["engstellen"]["profil"])
-        self.punkte = res.eng_punkte
-        self.undo: list[K.KnotenSatz] = []
+        self.punkte = res.eng_punkte                     # Messpunkte (QG, HG) als grauer Hintergrund
+        self.undo: list[K.KnotenSatz] = []               # Rückgängig: Kopien früherer Stände
         self.geaendert = False
         self._refreshing = False
         self._drag: int | None = None
@@ -92,6 +101,7 @@ class KnotenEditor(QDialog):
         lay = QVBoxLayout(self)
         split = QSplitter(Qt.Horizontal)
 
+        # --- linke Seite: Knotentabelle und Knöpfe
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
@@ -166,6 +176,7 @@ class KnotenEditor(QDialog):
 
         split.addWidget(left)
 
+        # --- rechte Seite: matplotlib-Grafik mit Werkzeugleiste und Zeichenmodus
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
@@ -196,6 +207,7 @@ class KnotenEditor(QDialog):
         self._gummi = None
         self._tree = None
         self._setzen_umschalten(False)
+        # Mausereignisse der Grafik an die eigenen Methoden (Abschnitt „Maus“) weiterleiten
         self.canvas.mpl_connect("button_press_event", self._press)
         self.canvas.mpl_connect("motion_notify_event", self._motion)
         self.canvas.mpl_connect("button_release_event", self._release)
@@ -206,6 +218,7 @@ class KnotenEditor(QDialog):
         split.setSizes([400, 580])
         lay.addWidget(split, 1)
 
+        # --- unten: Infozeile und Knöpfe Rückgängig / Zurücksetzen / Speichern / Schließen
         self.info = QLabel()
         self.info.setWordWrap(True)
         lay.addWidget(self.info)
@@ -235,6 +248,7 @@ class KnotenEditor(QDialog):
 
     # ------------------------------------------------------------------ Hilfen
     def _merken(self) -> None:
+        """Aktuellen Stand für Rückgängig sichern (höchstens 200 Schritte)."""
         self.undo.append(self.ks.kopie())
         del self.undo[:-200]
         self.geaendert = True
@@ -254,7 +268,9 @@ class KnotenEditor(QDialog):
             self.t_kn.scrollToItem(self.t_kn.item(idx[-1], 0))
 
     def _refresh(self, view: bool = False, auswahl: list[int] | None = None) -> None:
-        self._refreshing = True
+        """Tabelle, Infozeile und Grafik neu aufbauen; `auswahl` = danach markierte Zeilen,
+        `view` = Ausschnitt neu auf die Knoten setzen."""
+        self._refreshing = True                          # verhindert, dass _kn_changed beim Füllen auslöst
         sel = self.ausgewaehlte_knoten() if auswahl is None else auswahl
         n = len(self.ks.knoten)
         self.t_kn.setRowCount(n)
@@ -293,8 +309,9 @@ class KnotenEditor(QDialog):
         self._draw(view=view)
 
     def _draw(self, view: bool = False) -> None:
+        """Grafik zeichnen: Messpunkte, Profil, Kanten, Knoten (markierte orange), Nummern."""
         ax = self.ax
-        xl, yl = ax.get_xlim(), ax.get_ylim()
+        xl, yl = ax.get_xlim(), ax.get_ylim()            # Zoom merken
         ax.clear()
         if self.punkte is not None and len(self.punkte):
             ax.scatter(self.punkte[:, 0], self.punkte[:, 1], s=0.5, c="0.65", linewidths=0, rasterized=True)
@@ -337,6 +354,7 @@ class KnotenEditor(QDialog):
 
     # ------------------------------------------------------------------ Tabellen
     def _kn_changed(self, it: QTableWidgetItem) -> None:
+        """Zelle der Tabelle geändert: Haken setzt/entfernt eine Kante, Zahlen ändern den Knoten."""
         if self._refreshing:
             return
         i, c = it.row(), it.column()
@@ -408,6 +426,7 @@ class KnotenEditor(QDialog):
         self._refresh(auswahl=neu)
 
     def einrasten(self) -> None:
+        """Markierte Knoten auf den jeweils nächsten Messpunkt setzen."""
         sel = self.ausgewaehlte_knoten()
         if not sel or self.punkte is None or not len(self.punkte):
             return
@@ -420,6 +439,7 @@ class KnotenEditor(QDialog):
         self._refresh(auswahl=sel)
 
     def kopieren(self) -> None:
+        """Strg+C: Knoten als Text in die Zwischenablage, die Kanten zusätzlich in _ABLAGE."""
         from PySide6.QtWidgets import QApplication
         sel = self.ausgewaehlte_knoten()
         if not sel:
@@ -431,6 +451,7 @@ class KnotenEditor(QDialog):
         self.info.setText(self.info.text() + f"<br>{len(punkte)} Knoten kopiert ({len(kanten)} Kanten)")
 
     def einfuegen(self) -> None:
+        """Strg+V: Knoten aus der Zwischenablage hinter dem markierten Knoten einfügen."""
         from PySide6.QtWidgets import QApplication
         text = QApplication.clipboard().text()
         try:
@@ -463,6 +484,7 @@ class KnotenEditor(QDialog):
         self._refresh(view=True)
 
     def speichern(self) -> bool:
+        """Über knoten.speichern zurückschreiben; danach meldet das Signal dem Hauptfenster die Änderung."""
         try:
             files = K.speichern(self.ks, self.res, self.nr)
         except Exception as exc:
@@ -482,6 +504,7 @@ class KnotenEditor(QDialog):
         return True
 
     def closeEvent(self, ev: Any) -> None:  # noqa: N802
+        """Beim Schließen mit ungespeicherten Änderungen nachfragen."""
         if self.geaendert:
             r = QMessageBox.question(self, self.windowTitle(), "Änderungen speichern?",
                                      QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
@@ -493,6 +516,7 @@ class KnotenEditor(QDialog):
 
     # ------------------------------------------------------------------ Maus
     def _naechster(self, ev: Any) -> int | None:
+        """Knoten unter dem Mauszeiger (Abstand in Bildschirmpixeln <= PICK_PX), sonst None."""
         if not self.ks.knoten or ev.x is None:
             return None
         kn = np.array(self.ks.knoten)[:, :2]
@@ -545,12 +569,13 @@ class KnotenEditor(QDialog):
         self.ax.set_ylim(y0, y1)
 
     def _setzen_umschalten(self, an: bool) -> None:
+        """Zeichenmodus „Punkte setzen“ ein/aus: Mauszeiger und Hilfetext anpassen."""
         if an and self.toolbar.mode:                     # Zoom/Pan der Werkzeugleiste ausschalten
             (self.toolbar.pan if "pan" in str(self.toolbar.mode) else self.toolbar.zoom)()
         self.canvas.setCursor(Qt.CrossCursor if an else Qt.ArrowCursor)
         if an:
             self.hilfe.setText("<b>Punkte setzen:</b> Klick = neuer Knoten nach dem markierten (zwischen ihm und dem folgenden) · "
-                               "Klick auf vorhandenen Knoten = dorthin verbinden · Rechtsklick = Linie beenden · "
+                               "Klick auf vorhandenen Knoten = verbinden bzw. Lage übernehmen · Rechtsklick = Linie beenden · "
                                "Mausrad = Zoom · Esc = Modus beenden")
         else:
             self.hilfe.setText("Klick: Knoten wählen (Strg: mehrere) · Ziehen: verschieben · "
@@ -597,7 +622,8 @@ class KnotenEditor(QDialog):
         self._refresh(auswahl=[neu])
 
     def _press(self, ev: Any) -> None:
-        if ev.inaxes is not self.ax or self.toolbar.mode:
+        """Maustaste gedrückt: Zeichenmodus, Doppelklick (neuer Knoten) oder Knoten wählen/Ziehen beginnen."""
+        if ev.inaxes is not self.ax or self.toolbar.mode:   # Zoom/Pan der Werkzeugleiste hat Vorrang
             return
         if self.b_setzen.isChecked():
             if ev.button == 3:                           # Rechtsklick: Linie beenden
@@ -631,6 +657,7 @@ class KnotenEditor(QDialog):
         self._drag_moved = False
 
     def _motion(self, ev: Any) -> None:
+        """Mausbewegung: Vorschau-Linie im Zeichenmodus, sonst gezogenen Knoten mitführen."""
         if self.b_setzen.isChecked() and self._gummi is not None:   # Vorschau-Linie zum Mauszeiger
             sel = self.ausgewaehlte_knoten()
             if len(sel) == 1 and ev.inaxes is self.ax and ev.xdata is not None:
@@ -648,6 +675,7 @@ class KnotenEditor(QDialog):
         self._draw()
 
     def _release(self, ev: Any) -> None:
+        """Maustaste losgelassen: Ziehen beenden (ein Rückgängig-Schritt für die ganze Bewegung)."""
         if self._drag is None:
             return
         i, self._drag = self._drag, None

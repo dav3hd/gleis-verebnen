@@ -70,6 +70,7 @@ def parse_km(text: str) -> float:
 
 
 def _put(line: str, key: str, text: str, left: bool = False) -> str:
+    """Schreibt `text` an die Spaltenposition des Felds `key` in die Zeile (feste Breite, rechts-/linksbündig)."""
     a, b = FELDER[key]
     w = b - a
     if len(text) > w:
@@ -79,6 +80,7 @@ def _put(line: str, key: str, text: str, left: bool = False) -> str:
     return line[:a] + text + line[b:]
 
 
+# Je Satzart die erste Zeile aus der Vorlage-.lue; nicht berechnete Felder werden daraus unverändert übernommen
 @dataclass
 class LueVorlage:
     kopf: str
@@ -101,6 +103,7 @@ class LueVorlage:
         return cls(first["1003"], first["2603"], first["3003"], first["4003"], first["5003"], str(path))
 
 
+# Eine Engstelle in .lue-Form: km-Bereich, Knoten (QG, HG, km), Seite, Überhöhung, Kanten
 @dataclass
 class LueObjekt:
     km_beginn: float
@@ -123,6 +126,7 @@ class LueObjekt:
 
 
 def lue_lines(objekte: list[LueObjekt], v: LueVorlage, heute: date | None = None) -> list[str]:
+    """Alle Zeilen der .lue: je Objekt Kopf (1003), Aufnahme (2603), Code (3003), Knoten (4003), Kanten (5003)."""
     heute = heute or date.today()
     out: list[str] = []
     for nr, o in enumerate(objekte):
@@ -130,6 +134,7 @@ def lue_lines(objekte: list[LueObjekt], v: LueVorlage, heute: date | None = None
         n = len(o.knoten)
         if n < 2:
             raise ValueError("eine Engstelle braucht mindestens 2 Knoten")
+        # Satz 1003: Kopf aus der Vorlage, berechnete Felder überschreiben
         k = v.kopf
         k = _put(k, "objekt_nr", idx)
         k = _put(k, "kopf_knotenzahl", str(n))
@@ -146,6 +151,7 @@ def lue_lines(objekte: list[LueObjekt], v: LueVorlage, heute: date | None = None
         k = _put(k, "kopf_hochwert", f"{o.hochwert:.3f}")
         out.append(k.ljust(len(v.kopf)))
 
+        # Satz 2603: Aufnahme (Messdatum, km Ende) und 3003: Code (unverändert aus der Vorlage)
         a = _put(v.aufnahme, "objekt_nr", idx)
         if o.messdatum:
             a = _put(a, "aufn_messdatum", o.messdatum.strftime("%d%m%Y"))
@@ -154,6 +160,7 @@ def lue_lines(objekte: list[LueObjekt], v: LueVorlage, heute: date | None = None
 
         out.append(_put(v.code, "objekt_nr", idx).ljust(len(v.code)))
 
+        # Satz 4003: ein Knoten je Zeile (QG als Betrag, Seite R/L)
         base = v.knoten[:FELDER["objekt_nr"][0]]
         for i, (qg, hg, km) in enumerate(o.knoten, 1):
             ln = base
@@ -175,6 +182,7 @@ def lue_lines(objekte: list[LueObjekt], v: LueVorlage, heute: date | None = None
 
 
 def write_lue(path: str | Path, objekte: list[LueObjekt], v: LueVorlage, heute: date | None = None) -> None:
+    """Schreibt die .lue mit Windows-Zeilenenden und Windows-Zeichensatz (wie das DB-Beispiel)."""
     text = "\r\n".join(lue_lines(objekte, v, heute)) + "\r\n"
     Path(path).write_bytes(text.encode("cp1252", errors="replace"))
 
@@ -207,8 +215,10 @@ def objekt_aus_engstelle(meta: object, frame: object, e: object, half_len: float
     import numpy as np
 
     station = meta.chainage
+    # Gültigkeitsbereich der Engstelle: ganze Sektion, um 1 mm verschoben (wie im Beispiel)
     km0 = station - half_len + KM_VERSATZ
     km1 = station + half_len + KM_VERSATZ
+    # Lage (Rechts-/Hochwert) am Beginn: TrackCenter, waagerecht entlang t um (km0 - Station) verschoben
     th = np.array([frame.t[0], frame.t[1]])
     th = th / np.linalg.norm(th)
     p0 = frame.c[:2] + (km0 - station) * th
@@ -236,7 +246,7 @@ def objekt_aus_engstelle(meta: object, frame: object, e: object, half_len: float
         u = -u if dz > 0 else u
     except KeyError:
         u = 0
-    md = None
+    md = None                                   # Messdatum aus der .meta, falls vorhanden
     dt = meta.get("DateTimeUTC")
     if dt:
         try:
